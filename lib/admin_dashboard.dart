@@ -31,6 +31,7 @@ import 'admin/devices_page.dart';
 import 'admin/item_profit_page.dart';
 import 'admin/rejection_check_page.dart';
 import 'admin/tag_profit_page.dart';
+import 'admin/receivables_page.dart';
 import 'head_approvals_page.dart';
 import 'utils/file_saver.dart';
 import 'admin_add_item_dialog.dart';
@@ -1490,6 +1491,16 @@ class _AdminDashboardState extends State<AdminDashboard> {
               onTap: () {
                 Navigator.pop(context);
                 Navigator.push(context, MaterialPageRoute(builder: (context) => const GpmSavedValuesPage()));
+              },
+            ),
+
+            ListTile(
+              leading: Icon(Icons.account_balance_wallet_outlined, color: Colors.indigo.shade400),
+              title: const Text('Receivables'),
+              subtitle: const Text('Billed (Sales Report) - paid (bank statement), client-wise', style: TextStyle(fontSize: 11)),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(context, MaterialPageRoute(builder: (context) => const ReceivablesPage()));
               },
             ),
 

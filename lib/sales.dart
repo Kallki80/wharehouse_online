@@ -7,6 +7,7 @@ import 'package:math_expressions/math_expressions.dart';
 import 'api_config.dart';
 import 'utils/piece_weight_prompt.dart';
 import 'utils/units.dart';
+import 'utils/item_tags.dart';
 
 // API Helper Functions
 Future<List<String>> getVendors() async {
@@ -119,7 +120,7 @@ Future<void> insertSale(Map<String, dynamic> data) async {
     body: json.encode(data),
   );
   if (response.statusCode != 200) {
-    throw Exception('Failed to insert sale');
+    throw Exception(serverMessage(response, 'Failed to insert sale'));
   }
 }
 
@@ -156,6 +157,10 @@ class SaleItem {
   final TextEditingController otherItemController = TextEditingController();
   bool isReadOnly = false;
   bool isLoadingRate = false;
+  bool loadingTags = false;
+  bool tagsNotInStock = false;
+  Map<String, String> poOfTag = {};
+  final GlobalKey cardKey = GlobalKey();
 
   void dispose() {
     qtyController.dispose();
@@ -226,6 +231,8 @@ int? _editingWaitlistId;
   final List<String> _units = ["Kg", "g", "pcs", "L", "ml"];
 
   bool _isLoading = true;
+
+  bool _shownOnce = false;
   bool _noClientsWarning = false;
   final bool _refreshEnabled = true;
 
@@ -367,6 +374,9 @@ void _autofillItemsFromSO(String soNumber) {
         
         saleItems.add(newItem);
       }
+      for (final it in saleItems) {
+        Future.microtask(() => _loadTags(it));
+      }
       if (saleItems.isEmpty) {
         _addNewItem();
       }
@@ -482,11 +492,48 @@ void _autofillItemsFromSO(String soNumber) {
     super.dispose();
   }
 
-  void _addNewItem() {
+  void _addNewItem({bool scroll = false}) {
     final newItem = SaleItem();
     setState(() {
       saleItems.add(newItem);
     });
+    if (scroll) scrollIntoViewLater(newItem.cardKey);
+  }
+
+  /// Tags of the item that can be in stock on the CTRL date (+ PO of each tag) from the server.
+  Future<void> _loadTags(SaleItem saleItem) async {
+    final item = saleItem.selectedItem;
+    if (item == null || item.isEmpty || saleItem.isOtherItem) return;
+    setState(() => saleItem.loadingTags = true);
+    final t = await loadItemTags(item, date: _ctrlDate);
+    if (!mounted || saleItem.selectedItem != item) return;
+    setState(() {
+      saleItem.loadingTags = false;
+      if (t.tags.isNotEmpty || saleItem.availableTags.isEmpty) {
+        saleItem.availableTags = t.tags;
+        saleItem.tagsNotInStock = t.notInStock;
+      }
+      saleItem.poOfTag = t.poOfTag;
+      if (saleItem.selectedTag != null && !saleItem.availableTags.contains(saleItem.selectedTag)) saleItem.selectedTag = null;
+      if (saleItem.selectedTag == null && saleItem.availableTags.length == 1) saleItem.selectedTag = saleItem.availableTags.first;
+      final tag = saleItem.selectedTag;
+      if (tag != null && (saleItem.poFromTag ?? '').isEmpty && (t.poOfTag[tag] ?? '').isNotEmpty) saleItem.poFromTag = t.poOfTag[tag];
+    });
+  }
+
+  /// Same item with the same tag twice in one entry is not allowed (same item with different tags is).
+  String? _duplicateTagError() {
+    final seen = <String>{};
+    for (final it in saleItems) {
+      final name = (it.isOtherItem ? it.otherItemController.text : (it.selectedItem ?? '')).trim().toLowerCase();
+      if (name.isEmpty) continue;
+      final key = '$name|${(it.selectedTag ?? '').trim().toLowerCase()}';
+      if (!seen.add(key)) {
+        return '${it.selectedItem ?? name} with tag ${it.selectedTag ?? '(none)'} is entered twice in this entry. '
+            'Enter it once (add the quantities) or choose a different tag.';
+      }
+    }
+    return null;
   }
 
   void _removeItem(int index) {
@@ -569,6 +616,11 @@ double _evaluateExpression(String expression) {
   Future<void> _handleAddToWaitlist() async {
     final isFormValid = _formKey.currentState!.validate();
     if (!isFormValid) return;
+    final dupErr = _duplicateTagError();
+    if (dupErr != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(dupErr), backgroundColor: Colors.redAccent));
+      return;
+    }
 
     String finalClient = _isOtherClient ? _otherClientController.text : (_selectedClient ?? '');
 
@@ -649,6 +701,12 @@ double _evaluateExpression(String expression) {
       return;
     }
 
+    final dupErr = _duplicateTagError();
+    if (dupErr != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(dupErr), backgroundColor: Colors.redAccent));
+      return;
+    }
+
     final batchData = _collectSaleData(
       _isOtherClient ? _otherClientController.text : (_selectedClient ?? ''),
       DateFormat('hh:mm a').format(DateTime.now())
@@ -672,14 +730,24 @@ double _evaluateExpression(String expression) {
         if (clientName.isNotEmpty) await insertVendor(clientName);
       }
 
+      String? firstError;
       final results = await Future.wait(
         batchData.map((data) => insertSale(data).then((_) => true).catchError((e) {
           debugPrint('Failed to save item ${data['item']}: $e');
+          firstError ??= '$e'.replaceFirst('Exception: ', '');
           return false;
         }))
       );
 
       final successCount = results.where((r) => r == true).length;
+      if (successCount < batchData.length && firstError != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Saved $successCount/${batchData.length}. Not saved: $firstError'),
+          backgroundColor: Colors.red,
+          duration: const Duration(seconds: 6),
+        ));
+        if (successCount == 0) return; // nothing saved: keep the form to correct it
+      }
       if (_editingWaitlistId != null) {
         await deleteWaitlistedSale(_editingWaitlistId!);
       }
@@ -732,6 +800,7 @@ double _evaluateExpression(String expression) {
         if (saleItem.availableTags.length == 1) {
           _onTagChanged(saleItem, saleItem.availableTags.first);
         }
+        Future.microtask(() => _loadTags(saleItem));
         
         // Auto-fill rate from previous sales
         _autofillRateForItem(saleItem, val);
@@ -776,6 +845,8 @@ double _evaluateExpression(String expression) {
         );
         if (match.isNotEmpty) {
           saleItem.poFromTag = match['po_number'] ?? '';
+        } else if ((saleItem.poOfTag[tag] ?? '').isNotEmpty) {
+          saleItem.poFromTag = saleItem.poOfTag[tag];
         }
       }
     });
@@ -813,6 +884,7 @@ double _evaluateExpression(String expression) {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLoading) _shownOnce = true; // after the first load the form stays on screen (and where it was scrolled)
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
@@ -825,7 +897,7 @@ double _evaluateExpression(String expression) {
         ),
         elevation: 4,
       ),
-      body: _isLoading
+      body: _isLoading && !_shownOnce
           ? const Center(child: CircularProgressIndicator())
           : SingleChildScrollView(
               padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 16.0),
@@ -861,7 +933,7 @@ double _evaluateExpression(String expression) {
                               TextButton.icon(
                                 icon: const Icon(Icons.add_circle_outline, color: Colors.green, size: 20),
                                 label: const Text("Add More Items", style: TextStyle(color: Colors.green, fontWeight: FontWeight.bold, fontSize: 13)),
-                                onPressed: _addNewItem,
+                                onPressed: () => _addNewItem(scroll: true),
                               ),
 const SizedBox(height: 24),
                             // Payment Section - Direct Fields
@@ -1250,6 +1322,7 @@ const SizedBox(height: 24),
   Widget _buildItemEntry(int index) {
     final saleItem = saleItems[index];
     return Container(
+      key: saleItem.cardKey,
       margin: const EdgeInsets.symmetric(vertical: 8),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -1287,19 +1360,14 @@ const SizedBox(height: 24),
             validator: (val) => val == null ? "Required" : null,
           ),
           const SizedBox(height: 12),
-          DropdownButtonFormField<String>(
-            decoration: InputDecoration(
-              labelText: "Select Item Tag",
-              labelStyle: const TextStyle(fontSize: 13),
-              prefixIcon: Icon(Icons.tag, color: Colors.green.shade300, size: 20),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-              filled: true,
-              fillColor: Colors.grey.shade50,
-            ),
-            style: const TextStyle(fontSize: 13, color: Colors.black),
-            isExpanded: true,
-            initialValue: saleItem.selectedTag,
-            items: saleItem.availableTags.map((t) => DropdownMenuItem(value: t, child: Text(t, style: const TextStyle(fontSize: 13)))).toList(),
+          TagPickerField(
+            keySeed: '${identityHashCode(saleItem)}',
+            tags: saleItem.availableTags,
+            value: saleItem.selectedTag,
+            itemChosen: saleItem.selectedItem != null && !saleItem.isOtherItem,
+            loading: saleItem.loadingTags,
+            notInStock: saleItem.tagsNotInStock,
+            color: Colors.green.shade300,
             onChanged: (val) => _onTagChanged(saleItem, val),
           ),
           const SizedBox(height: 12),

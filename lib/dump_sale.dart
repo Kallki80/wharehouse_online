@@ -6,6 +6,7 @@ import 'dart:convert';
 
 import 'api_config.dart';
 import 'utils/piece_weight_prompt.dart';
+import 'utils/item_tags.dart';
 
 // API Helper Functions
 Future<List<String>> getPurchasedItems() async {
@@ -44,7 +45,7 @@ Future<void> insertDumpSale(Map<String, dynamic> data) async {
     body: json.encode(data),
   );
   if (response.statusCode != 200) {
-    throw Exception('Failed to insert dump sale');
+    throw Exception(serverMessage(response, 'Failed to insert dump sale'));
   }
 }
 
@@ -68,6 +69,10 @@ class DumpItem {
   final TextEditingController tagController = TextEditingController(); // Item Tag के लिए
   bool isOtherItem = false;
   final TextEditingController otherItemController = TextEditingController();
+  List<String> availableTags = [];
+  bool loadingTags = false;
+  bool tagsNotInStock = false;
+  final GlobalKey cardKey = GlobalKey();
 
   void dispose() {
     qtyController.dispose();
@@ -94,6 +99,7 @@ class _DumpSaleState extends State<DumpSale> {
   List<String> _items = [];
   final List<String> units = ["Kg", "g", "pcs", "L", "ml"];
   bool _isLoading = true;
+  bool _shownOnce = false;
 
   // Control date of this dump entry (defaults to today, can be changed)
   DateTime _ctrlDate = DateTime.now();
@@ -132,10 +138,12 @@ class _DumpSaleState extends State<DumpSale> {
     super.dispose();
   }
 
-  void _addNewItem() {
+  void _addNewItem({bool scroll = false}) {
+    final it = DumpItem();
     setState(() {
-      dumpItems.add(DumpItem());
+      dumpItems.add(it);
     });
+    if (scroll) scrollIntoViewLater(it.cardKey);
   }
 
   void _removeItem(int index) {
@@ -217,8 +225,21 @@ class _DumpSaleState extends State<DumpSale> {
     // entries only in pieces (no kg): average weight per piece is mandatory
     if (!mounted) return;
     if (!await ensurePieceWeights(context, batch, _ctrlDate)) return;
-    for (final dataToSave in batch) {
-      await insertDumpSale(dataToSave);
+    var saved = 0;
+    try {
+      for (final dataToSave in batch) {
+        await insertDumpSale(dataToSave);
+        saved++;
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Saved $saved/${batch.length}. Not saved: ${'$e'.replaceFirst('Exception: ', '')}'),
+          backgroundColor: Colors.red,
+          duration: const Duration(seconds: 6),
+        ));
+      }
+      return;
     }
 
     if (mounted) {
@@ -244,6 +265,7 @@ class _DumpSaleState extends State<DumpSale> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLoading) _shownOnce = true; // after the first load the form stays on screen (and where it was scrolled)
     return Scaffold(
       backgroundColor: Colors.grey.shade100,
       appBar: AppBar(
@@ -259,7 +281,7 @@ class _DumpSaleState extends State<DumpSale> {
         ),
         elevation: 4,
       ),
-      body: _isLoading
+      body: _isLoading && !_shownOnce
           ? const Center(child: CircularProgressIndicator())
           : SingleChildScrollView(
               padding: const EdgeInsets.all(16.0),
@@ -287,7 +309,7 @@ class _DumpSaleState extends State<DumpSale> {
                             TextButton.icon(
                               icon: const Icon(Icons.add_circle_outline, color: Colors.brown, size: 20),
                               label: const Text("Add More Items", style: TextStyle(color: Colors.brown, fontSize: 13)),
-                              onPressed: _addNewItem,
+                              onPressed: () => _addNewItem(scroll: true),
                             ),
                             const SizedBox(height: 18),
                             InkWell(
@@ -351,6 +373,7 @@ class _DumpSaleState extends State<DumpSale> {
   Widget _buildItemEntry(int index) {
     final dumpItem = dumpItems[index];
     return Padding(
+      key: dumpItem.cardKey,
       padding: const EdgeInsets.symmetric(vertical: 8.0),
       child: Column(
         children: [
@@ -369,14 +392,18 @@ class _DumpSaleState extends State<DumpSale> {
                         dumpItem.isOtherItem = (val == 'Other');
                       });
                       if (val != 'Other') {
-                        List<String> tags = await getPurchasedTagsForItem(val);
-                        if (tags.isNotEmpty) {
+                        setState(() {
+                          dumpItem.loadingTags = true;
+                          dumpItem.tagController.clear();
+                          dumpItem.availableTags = [];
+                        });
+                        final t = await loadItemTags(val, date: _ctrlDate);
+                        if (mounted && dumpItems.contains(dumpItem) && dumpItem.selectedItem == val) {
                           setState(() {
-                            dumpItem.tagController.text = tags.first;
-                          });
-                        } else {
-                          setState(() {
-                            dumpItem.tagController.clear();
+                            dumpItem.loadingTags = false;
+                            dumpItem.availableTags = t.tags;
+                            dumpItem.tagsNotInStock = t.notInStock;
+                            if (t.tags.length == 1) dumpItem.tagController.text = t.tags.first;
                           });
                         }
                       } else {
@@ -405,18 +432,15 @@ class _DumpSaleState extends State<DumpSale> {
           //   ),
           const SizedBox(height: 18),
           // Item Tag Field
-          TextFormField(
-            controller: dumpItem.tagController,
-            style: const TextStyle(fontSize: 13),
-            decoration: InputDecoration(
-              labelText: 'Item Tag',
-              labelStyle: const TextStyle(fontSize: 13),
-              prefixIcon: Icon(Icons.tag, color: Colors.brown.shade300, size: 20),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-              filled: true,
-              fillColor: Colors.grey.shade50,
-            ),
-            validator: (val) => (val == null || val.isEmpty) ? "Item Tag is required" : null,
+          TagPickerField(
+            keySeed: '${identityHashCode(dumpItem)}',
+            tags: dumpItem.availableTags,
+            value: dumpItem.tagController.text.isEmpty ? null : dumpItem.tagController.text,
+            itemChosen: dumpItem.selectedItem != null && !dumpItem.isOtherItem,
+            loading: dumpItem.loadingTags,
+            notInStock: dumpItem.tagsNotInStock,
+            color: Colors.brown.shade300,
+            onChanged: (v) => setState(() => dumpItem.tagController.text = v ?? ''),
           ),
           const SizedBox(height: 18),
           _buildQuantityField(

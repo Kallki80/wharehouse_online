@@ -131,6 +131,7 @@ Future<bool> deleteSo(int id) async {
 }
 
 class SoItem {
+  final GlobalKey cardKey = GlobalKey();
   String? selectedItem;
   final TextEditingController quantityKgController = TextEditingController();
   final TextEditingController quantityPcsController = TextEditingController();
@@ -173,6 +174,7 @@ class _GenerateSoNumberPageState extends State<GenerateSoNumberPage> {
   List<Map<String, dynamic>> _soDataList = [];
   List<String> _items = [];
   bool _isLoading = true;
+  bool _shownOnce = false;
 
   @override
   void initState() {
@@ -208,9 +210,18 @@ class _GenerateSoNumberPageState extends State<GenerateSoNumberPage> {
   }
 
 
-  void _addItemEntry() {
+  void _addItemEntry({bool scroll = false}) {
+    final it = SoItem();
     setState(() {
-      _soItems.add(SoItem());
+      _soItems.add(it);
+    });
+    if (scroll) _scrollIntoView(it.cardKey);
+  }
+
+  void _scrollIntoView(GlobalKey key) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final ctx = key.currentContext;
+      if (ctx != null) Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 300), curve: Curves.easeOut, alignment: 0.05);
     });
   }
 
@@ -414,13 +425,14 @@ class _GenerateSoNumberPageState extends State<GenerateSoNumberPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLoading) _shownOnce = true; // after the first load the form stays on screen (and where it was scrolled)
     return Scaffold(
       appBar: AppBar(
         title: const Text('Manage Clients & SO', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         backgroundColor: Colors.teal,
         foregroundColor: Colors.white,
       ),
-      body: _isLoading
+      body: _isLoading && !_shownOnce
           ? const Center(child: CircularProgressIndicator())
           : SingleChildScrollView(
               padding: const EdgeInsets.all(16.0),
@@ -496,12 +508,12 @@ items: ['Other', ..._registeredClientsData.map((c) => c['name']?.toString() ?? '
                           shrinkWrap: true,
                           physics: const NeverScrollableScrollPhysics(),
                           itemCount: _soItems.length,
-                          itemBuilder: (context, index) => _buildItemEntry(index),
+                          itemBuilder: (context, index) => KeyedSubtree(key: _soItems[index].cardKey, child: _buildItemEntry(index)),
                         ),
                         TextButton.icon(
                           icon: const Icon(Icons.add_circle_outline, color: Colors.teal, size: 20),
                           label: const Text("Add More Items", style: TextStyle(fontSize: 13)),
-                          onPressed: _addItemEntry,
+                          onPressed: () => _addItemEntry(scroll: true),
                         ),
                         const SizedBox(height: 32.0),
                         ElevatedButton(

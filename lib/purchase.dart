@@ -20,6 +20,7 @@ Future<double?> getLastPurchaseRateForItem(String itemName) async {
 }
 
 class PurchaseItem {
+  final GlobalKey cardKey = GlobalKey();
   String? selectedPoNumber;
   String? selectedItem;
   String? selectedVendor;
@@ -124,6 +125,7 @@ class _Page1State extends State<Page1> {
   final List<String> _units = ["Kg", "g", "pcs", "L", "ml"];
   Future<List<Map<String, dynamic>>>? _latestPurchases;
   bool _isLoading = true;
+  bool _shownOnce = false;
 
   @override
   void initState() {
@@ -202,8 +204,12 @@ class _Page1State extends State<Page1> {
       item.selectedUnitDump = units.first;
     }
     if (rebuild) {
-      setState(apply);
+      setState(() {
+        apply();
+        item.itemTagController.clear(); // a new PO line: a new tag for it
+      });
       _calculateAmountDue();
+      if (line != null) _generateTag(item, silent: true);
     } else {
       apply();
     }
@@ -275,10 +281,19 @@ class _Page1State extends State<Page1> {
     super.dispose();
   }
 
-  void _addNewItem() {
+  void _addNewItem({bool scroll = false}) {
+    final it = PurchaseItem();
     setState(() {
-      purchaseItems.add(PurchaseItem());
+      purchaseItems.add(it);
     });
+    if (scroll) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ctx = it.cardKey.currentContext;
+        if (ctx != null) {
+          Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 300), curve: Curves.easeOut, alignment: 0.05);
+        }
+      });
+    }
   }
 
   void _removeItem(int index) {
@@ -342,21 +357,24 @@ double _evaluateExpression(String expression) {
 
 
   
-  Future<void> _generateTag(PurchaseItem item) async {
+  /// Tag of a purchase entry: VENDOR-ITEM-ddMMyy-serial. Made automatically when the PO line is chosen
+  /// (and before saving, if still empty); the Generate button makes a new one.
+  Future<void> _generateTag(PurchaseItem item, {bool silent = false}) async {
     // 1. Vendor check
     if (item.selectedVendor == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Please select Vendor first")));
+      if (!silent) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Please select Vendor first")));
       return;
     }
 
     // 2. Item check
     if (item.selectedItem == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Please select Item first")));
+      if (!silent) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Please select Item first")));
       return;
     }
 
-    // 3. Date logic: PO expected date, otherwise CTRL date
+    // 3. Date logic: PO expected date, otherwise CTRL date, otherwise today
     DateTime? dateToUse = DateTime.tryParse(item.poLine?['expected_date']?.toString() ?? '') ?? ctrlDate;
+    if (dateToUse == null && silent) dateToUse = DateTime.now();
 
     if (dateToUse == null) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Please select CTRL date and PO first")));
@@ -387,7 +405,14 @@ double _evaluateExpression(String expression) {
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
         int sequence = data['sequence'];
+        // another line of this entry may already hold that number (not saved yet)
+        bool taken(int n) => purchaseItems.any((p) =>
+            !identical(p, item) && p.itemTagController.text == "$vendorPrefix-$itemPrefix-$dayPart-${n.toString().padLeft(4, '0')}");
+        while (taken(sequence)) {
+          sequence++;
+        }
         String paddedSequence = sequence.toString().padLeft(4, '0');
+        if (!mounted) return;
         
         setState(() {
           // Final Tag Format: VENDOR-ITEM-DATE-SERIAL
@@ -395,10 +420,10 @@ double _evaluateExpression(String expression) {
           item.itemTagController.text = "$vendorPrefix-$itemPrefix-$dayPart-$paddedSequence";
         });
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Failed to generate tag")));
+        if (!silent && mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Failed to generate tag")));
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Error generating tag: $e")));
+      if (!silent && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Error generating tag: $e")));
     }
   }
 
@@ -562,6 +587,13 @@ double _evaluateExpression(String expression) {
   // }
 
   Future<void> _handleSubmit() async {
+    // every purchase entry gets a tag: make the missing ones first
+    for (final p in purchaseItems) {
+      if (p.itemTagController.text.trim().isEmpty && p.poLine != null) {
+        await _generateTag(p, silent: true);
+      }
+    }
+    if (!mounted) return;
     final isFormValid = _formKey.currentState!.validate();
     final isDateSelected = ctrlDate != null;
     final allHavePo = purchaseItems.every((p) => p.poLine != null && p.poLine!['problem'] == null);
@@ -702,6 +734,7 @@ double _evaluateExpression(String expression) {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLoading) _shownOnce = true; // after the first load the form stays on screen (and where it was scrolled)
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
@@ -714,7 +747,7 @@ double _evaluateExpression(String expression) {
         ),
         elevation: 4,
       ),
-      body: _isLoading
+      body: _isLoading && !_shownOnce
           ? const Center(child: CircularProgressIndicator())
           : SingleChildScrollView(
               padding: const EdgeInsets.all(16.0),
@@ -757,7 +790,7 @@ double _evaluateExpression(String expression) {
                             TextButton.icon(
                               icon: const Icon(Icons.add_circle_outline, color: Colors.indigo, size: 20),
                               label: const Text("Add More Items", style: TextStyle(color: Colors.indigo, fontSize: 13)),
-                              onPressed: _addNewItem,
+                              onPressed: () => _addNewItem(scroll: true),
                             ),
                             const SizedBox(height: 24),
                             // Direct Payment Section - Simple Fields
@@ -904,6 +937,7 @@ double _evaluateExpression(String expression) {
   Widget _buildItemEntry(int index) {
     final item = purchaseItems[index];
     return Container(
+      key: item.cardKey,
       margin: const EdgeInsets.symmetric(vertical: 12.0),
       padding: const EdgeInsets.all(16.0),
       decoration: BoxDecoration(

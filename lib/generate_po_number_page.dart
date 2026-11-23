@@ -233,6 +233,7 @@ Future<List<Map<String, dynamic>>> getLatestGeneratedPOs() async {
 }
 
 class POItemEntry {
+  final GlobalKey cardKey = GlobalKey();
   String? selectedItem;
   String? selectedVendor;
   String? selectedUnit = 'kg'; // Default set to kg
@@ -319,6 +320,7 @@ class _GeneratePoPageState extends State<GeneratePoPage> {
   final List<String> _units = ['kg', 'pcs', 'box', 'bag', 'ton'];
   late Future<List<Map<String, dynamic>>> _latestPOs;
   bool _isLoading = true;
+  bool _shownOnce = false;
   bool _isSubmitting = false; // Flag to prevent duplicate submissions
 
 final TextEditingController _manageItemCtrl = TextEditingController();
@@ -334,13 +336,20 @@ final TextEditingController _manageVendorCtrl = TextEditingController();
     _extraExpensesController.addListener(_calculateTotals);
   }
 
-void _addItemEntry() {
+void _addItemEntry({bool scroll = false}) {
     setState(() {
       _itemEntries.add(POItemEntry());
     });
     // Add listeners to new entry for total calculation
     _itemEntries.last.qtyController.addListener(_calculateTotals);
     _itemEntries.last.rateController.addListener(_calculateTotals);
+    if (scroll) {
+      final key = _itemEntries.last.cardKey;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ctx = key.currentContext;
+        if (ctx != null) Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 300), curve: Curves.easeOut, alignment: 0.05);
+      });
+    }
   }
 
   void _calculateTotals() {
@@ -976,6 +985,7 @@ _manageItemCtrl.dispose();
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLoading) _shownOnce = true; // after the first load the form stays on screen (and where it was scrolled)
     return Scaffold(
       backgroundColor: Colors.grey.shade50,
       appBar: AppBar(
@@ -984,7 +994,7 @@ _manageItemCtrl.dispose();
         backgroundColor: Colors.teal,
         elevation: 4,
       ),
-      body: _isLoading
+      body: _isLoading && !_shownOnce
           ? const Center(child: CircularProgressIndicator())
           : SingleChildScrollView(
               padding: const EdgeInsets.all(16.0),
@@ -1078,12 +1088,12 @@ IconButton(
                       physics: const NeverScrollableScrollPhysics(),
                       itemCount: _itemEntries.length,
                       itemBuilder: (context, index) {
-                        return _buildItemCard(index);
+                        return KeyedSubtree(key: _itemEntries[index].cardKey, child: _buildItemCard(index));
                       },
                     ),
 const SizedBox(height: 16),
                     ElevatedButton.icon(
-                      onPressed: _addItemEntry,
+                      onPressed: () => _addItemEntry(scroll: true),
                       icon: const Icon(Icons.add, size: 20),
                       label: const Text('Add More Items', style: TextStyle(fontSize: 13)),
                       style: ElevatedButton.styleFrom(

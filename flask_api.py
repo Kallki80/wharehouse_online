@@ -2824,7 +2824,7 @@ def insert_vendor_rejection():
 
     # ctrl_date is coming from frontend (vendor_rejection.dart)
     cursor.execute(
-        'INSERT INTO vendor_rejections (item, vendor, po_number, quantity_sent, unit, pcs, date, time, ctrl_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO vendor_rejections (item, vendor, po_number, quantity_sent, unit, pcs, date, time, ctrl_date, item_tag) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (
             row.get('item'),
             row.get('vendor'),
@@ -2835,6 +2835,7 @@ def insert_vendor_rejection():
             row.get('date') or datetime.now().strftime('%Y-%m-%d'),  # submission date
             row.get('time'),
             row.get('ctrl_date'),
+            (str(row.get('item_tag') or '').strip() or None),
         ),
     )
 
@@ -7187,8 +7188,14 @@ def _gpm_upload_report_inner(data=None):
     if data is None:
         data = request.get_json(silent=True) or {}
     rtype = data.get('report_type')
-    if rtype not in ('sales', 'purchase', 'expense'):
-        return jsonify({'success': False, 'message': "report_type must be 'sales', 'purchase' or 'expense'"}), 400
+    if rtype not in ('sales', 'purchase', 'expense', 'bank'):
+        return jsonify({'success': False, 'message': "report_type must be 'sales', 'purchase', 'expense' or 'bank'"}), 400
+    if rtype == 'bank':  # bank statement for Receivables
+        try:
+            r = _rcv_bank_upload(base64.b64decode(data.get('file_b64') or ''), data.get('filename'))
+            return jsonify(r), (200 if r.get('success') else 400)
+        except Exception as e:
+            return jsonify({'success': False, 'message': f'Could not read the bank statement: {e}'}), 400
     if rtype == 'expense':
         try:
             return jsonify(_save_expense_upload(base64.b64decode(data.get('file_b64') or ''), data.get('filename')))
@@ -10947,6 +10954,1358 @@ def tag_profit_export():
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 
+# ---------- Receivables: billed (Sales Report) - paid (bank statement), client-wise ----------
+def _setup_receivables():
+    conn = _report_conn()
+    try:
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_clients (
+            name TEXT PRIMARY KEY, added_at TEXT, active INTEGER DEFAULT 1)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_party_map (
+            party_key TEXT PRIMARY KEY, party_name TEXT, client_name TEXT, updated_at TEXT)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_payer_map (
+            pattern TEXT PRIMARY KEY, client_name TEXT, updated_at TEXT)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_bank_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT, account_no TEXT, period_from TEXT,
+            period_to TEXT, uploaded_at TEXT, rows INTEGER, deposits INTEGER)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_bank_txns (
+            txn_key TEXT PRIMARY KEY, txn_id TEXT, txn_date TEXT, remarks TEXT, deposit REAL,
+            withdrawal REAL, balance TEXT, account_no TEXT, upload_id INTEGER)''')
+        conn.execute('CREATE INDEX IF NOT EXISTS ix_rcv_bank_date ON rcv_bank_txns (txn_date)')
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_balances (
+            client_name TEXT, as_of TEXT, outstanding REAL, kind TEXT, base_date TEXT, base_amount REAL,
+            billed REAL, paid REAL, saved_at TEXT, PRIMARY KEY (client_name, as_of))''')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _rcv_key(s):
+    return ' '.join(_re.sub(r'[^a-z0-9]+', ' ', str(s or '').lower()).split())
+
+
+def _rcv_payer(remarks):
+    """Payer of a bank deposit from its remarks -> (suggested pattern, label).
+    NEFT/RTGS: the sender name; IMPS: the name part; UPI: the UPI id; else the text without numbers."""
+    r = str(remarks or '').strip()
+    up = r.upper()
+    parts = [p.strip() for p in _re.split(r'[-/]', r)]
+    if up.startswith(('NEFT', 'RTGS')) and len(parts) >= 3:
+        name = parts[2]
+        return name.upper(), f'{parts[0].upper()} from {name}'
+    if up.startswith(('MMT/IMPS', 'IMPS')):
+        segs = [p for p in r.split('/') if p.strip()]
+        name = next((s for s in segs[2:] if _re.search(r'[A-Za-z]{3,}', s) and not s.upper().startswith('IMPS')), None)
+        if name:
+            return name.strip().upper(), f'IMPS from {name.strip()}'
+    if up.startswith('UPI/'):
+        segs = r.split('/')
+        vpa = segs[3].strip() if len(segs) > 3 else ''
+        note = segs[2].strip() if len(segs) > 2 else ''
+        bank = segs[4].strip() if len(segs) > 4 else ''
+        if vpa:
+            return vpa.upper(), f'UPI {vpa} {note} {bank}'.strip()
+    txt = _re.sub(r'\d+', ' ', up)
+    txt = ' '.join(_re.sub(r'[^A-Z ]+', ' ', txt).split())
+    return (txt[:40] or up[:40]), r[:80]
+
+
+def _rcv_amount(v):
+    if v is None:
+        return 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().replace(',', '')
+    neg = s.endswith(('Dr', 'DR')) or s.startswith('-')
+    s = _re.sub(r'[^0-9.]', '', s)
+    try:
+        x = float(s) if s else 0.0
+    except ValueError:
+        x = 0.0
+    return -x if neg else x
+
+
+def _rcv_date(v):
+    if v is None or v == '':
+        return None
+    if hasattr(v, 'strftime'):
+        return v.strftime('%Y-%m-%d')
+    s = str(v).strip()[:11]
+    for fmt in ('%d/%b/%Y', '%d-%b-%Y', '%d/%m/%Y', '%d-%m-%Y', '%Y-%m-%d', '%d %b %Y', '%d/%m/%y', '%d-%m-%y'):
+        try:
+            return datetime.strptime(s.strip(), fmt).strftime('%Y-%m-%d')
+        except ValueError:
+            continue
+    return _to_iso_date(s)
+
+
+def _rcv_bank_upload(raw, filename):
+    """Bank statement (Excel): deposits saved (the same transaction uploaded again is kept once)."""
+    import io as _io
+    import hashlib
+    from openpyxl import load_workbook
+    wb = load_workbook(_io.BytesIO(raw), data_only=True)
+    account, p_from, p_to = None, None, None
+    txns = []
+    for ws in wb.worksheets:
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+        hdr_i = None
+        for i, r in enumerate(rows[:60]):
+            cells = [str(v or '').strip().lower() for v in r]
+            joined = ' | '.join(cells)
+            for j, c in enumerate(cells):
+                if c.startswith('a/c no') or c.startswith('account no') or c.startswith('account number'):
+                    nxt = next((str(x).strip() for x in r[j + 1:] if x not in (None, '')), None)
+                    account = account or nxt
+            m = _re.search(r'from\s+(\d{1,2}[/-]\w{2,3}[/-]\d{2,4})\s+to\s+(\d{1,2}[/-]\w{2,3}[/-]\d{2,4})', joined)
+            if m:
+                p_from, p_to = _rcv_date(m.group(1)), _rcv_date(m.group(2))
+            if hdr_i is None and any(('deposit' in c or 'credit' in c) for c in cells) and \
+                    any(('remark' in c or 'narration' in c or 'description' in c or 'particular' in c) for c in cells):
+                hdr_i = i
+        if hdr_i is None:
+            continue
+        h = [str(v or '').strip().lower() for v in rows[hdr_i]]
+
+        def col(*names, avoid=()):
+            for n in names:
+                for j, c in enumerate(h):
+                    if n in c and not any(a in c for a in avoid):
+                        return j
+            return None
+        c_rem = col('remark', 'narration', 'description', 'particular')
+        c_dep = col('deposit', 'credit', avoid=('debit',))
+        c_wd = col('withdrawal', 'debit')
+        c_date = col('transaction date', 'txn date', 'tran date', 'value date', 'date', avoid=('posted',))
+        c_id = col('tran. id', 'tran id', 'transaction id', 'txn id', 'ref. no', 'reference')
+        c_bal = col('balance')
+        for r in rows[hdr_i + 1:]:
+            if not r or all(v in (None, '') for v in r):
+                continue
+            d = _rcv_date(r[c_date]) if c_date is not None and c_date < len(r) else None
+            rem = str(r[c_rem]).strip() if c_rem is not None and c_rem < len(r) and r[c_rem] is not None else ''
+            if not d or not rem:
+                continue
+            dep = _rcv_amount(r[c_dep]) if c_dep is not None and c_dep < len(r) else 0.0
+            wd = _rcv_amount(r[c_wd]) if c_wd is not None and c_wd < len(r) else 0.0
+            tid = str(r[c_id]).strip() if c_id is not None and c_id < len(r) and r[c_id] not in (None, '') else ''
+            bal = str(r[c_bal]).strip() if c_bal is not None and c_bal < len(r) and r[c_bal] is not None else ''
+            key = (str(account or '') + '|' + tid) if tid else hashlib.sha1(f'{account}|{d}|{rem}|{dep}|{wd}|{bal}'.encode()).hexdigest()
+            txns.append((key, tid, d, rem, dep, wd, bal))
+    if not txns:
+        return {'success': False, 'message': 'No transactions found - the sheet needs columns like Date, Transaction Remarks / '
+                                             'Narration and Deposit / Credit amount'}
+    dates = sorted(t[2] for t in txns)
+    p_from, p_to = p_from or dates[0], p_to or dates[-1]
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        now = _ist_now().isoformat(timespec='seconds')
+        deps = sum(1 for t in txns if t[4] > 0)
+        cur.execute('INSERT INTO rcv_bank_uploads (filename, account_no, period_from, period_to, uploaded_at, rows, deposits) '
+                    'VALUES (?,?,?,?,?,?,?)', (filename, account, p_from, p_to, now, len(txns), deps))
+        uid = cur.lastrowid
+        new = 0
+        for key, tid, d, rem, dep, wd, bal in txns:
+            cur.execute('INSERT OR IGNORE INTO rcv_bank_txns (txn_key, txn_id, txn_date, remarks, deposit, withdrawal, balance, '
+                        'account_no, upload_id) VALUES (?,?,?,?,?,?,?,?,?)', (key, tid, d, rem, dep, wd, bal, account, uid))
+            new += cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return {'success': True, 'message': f'Bank statement saved: {len(txns)} transactions ({deps} deposits), {new} new, '
+                                        f'{p_from} to {p_to}', 'period_from': p_from, 'period_to': p_to,
+            'transactions': len(txns), 'new': new, 'account_no': account}
+
+
+def _rcv_maps(cur):
+    cur.execute('SELECT party_key, client_name FROM rcv_party_map WHERE client_name IS NOT NULL')
+    party = {k: c for k, c in cur.fetchall()}
+    cur.execute('SELECT pattern, client_name FROM rcv_payer_map WHERE client_name IS NOT NULL')
+    payer = sorted(((p, c) for p, c in cur.fetchall() if p), key=lambda x: -len(x[0]))
+    return party, payer
+
+
+def _rcv_payer_client(remarks, payer_map):
+    up = ' '.join(str(remarks or '').upper().split())
+    for p, c in payer_map:
+        if ' '.join(p.upper().split()) in up:
+            return c, p
+    return None, None
+
+
+def _rcv_coverage(cur):
+    cur.execute('SELECT period_from, period_to FROM rcv_bank_uploads')
+    bank = [(a, b) for a, b in cur.fetchall() if a and b]
+    cur.execute("SELECT DISTINCT control_date FROM gpm_report_invoices WHERE report_type = 'sales'")
+    sales_days = {r[0] for r in cur.fetchall() if r[0]}
+    return bank, sales_days
+
+
+@app.route('/receivables/setup', methods=['GET'])
+def receivables_setup():
+    """Everything the Receivables setup needs: app clients, selected clients, Sales Report party
+    names (with their client), bank payers (with their client), coverage, last saved outstanding."""
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM vendors WHERE name IS NOT NULL AND TRIM(name) <> ''")
+        clients_all = sorted({str(n).strip() for (n,) in cur.fetchall()}, key=str.lower)
+        cur.execute('SELECT name FROM rcv_clients WHERE active = 1 ORDER BY name COLLATE NOCASE')
+        selected = [r[0] for r in cur.fetchall()]
+        party_map, payer_map = _rcv_maps(cur)
+        cur.execute("SELECT party, COUNT(*), SUM(amount), MIN(control_date), MAX(control_date) FROM gpm_report_invoices "
+                    "WHERE report_type = 'sales' AND party IS NOT NULL AND TRIM(party) <> '' GROUP BY party")
+        parties = {}
+        for p, n, amt, d1, d2 in cur.fetchall():
+            k = _rcv_key(p)
+            x = parties.setdefault(k, {'party_key': k, 'party_name': str(p).strip(), 'invoices': 0, 'amount': 0.0,
+                                       'from': d1, 'to': d2, 'client': party_map.get(k)})
+            x['invoices'] += n
+            x['amount'] += amt or 0.0
+            x['from'], x['to'] = min(x['from'], d1), max(x['to'], d2)
+        # suggestion: an app client whose name words are in the party name
+        sel_keys = [(c, _rcv_key(c)) for c in (selected or clients_all)]
+        for x in parties.values():
+            if not x['client']:
+                best = None
+                pw = set(x['party_key'].split())
+                for c, ck in sel_keys:
+                    w = [t_ for t_ in ck.split() if len(t_) > 2 or t_.isdigit()]
+                    if not w:
+                        continue
+                    score = sum(1 for t_ in w if t_ in pw) / len(w)  # share of the client's words found in the party name
+                    if score >= 0.6 and (best is None or (score, len(w)) > (best[0], best[1])):
+                        best = (score, len(w), c)
+                x['suggested'] = best[2] if best else None
+            x['amount'] = round(x['amount'], 2)
+        cur.execute('SELECT remarks, deposit, txn_date FROM rcv_bank_txns WHERE deposit > 0')
+        payers = {}
+        for rem, dep, d in cur.fetchall():
+            pat, label = _rcv_payer(rem)
+            client, matched = _rcv_payer_client(rem, payer_map)
+            k = matched or pat
+            x = payers.setdefault(k, {'pattern': k, 'label': label, 'count': 0, 'amount': 0.0, 'client': client,
+                                      'last': d, 'example': rem})
+            x['count'] += 1
+            x['amount'] += dep
+            x['last'] = max(x['last'], d)
+        for x in payers.values():
+            x['amount'] = round(x['amount'], 2)
+        bank, sales_days = _rcv_coverage(cur)
+        cur.execute('SELECT client_name, as_of, outstanding, kind FROM rcv_balances ORDER BY as_of')
+        last = {}
+        for c, d, amt, kind in cur.fetchall():
+            last[c] = {'as_of': d, 'outstanding': amt, 'kind': kind}
+        cur.execute('SELECT pattern, client_name FROM rcv_payer_map ORDER BY client_name, pattern')
+        rules = [{'pattern': p, 'client': c} for p, c in cur.fetchall()]
+        cur.execute('SELECT id, client_name, src, filename, uploaded_at, rows, new_rows, date_from, date_to FROM rcv_stmt_uploads '
+                    'ORDER BY id DESC LIMIT 40')
+        stmts = [dict(zip(('id', 'client', 'src', 'filename', 'uploaded_at', 'rows', 'new', 'from', 'to'), r)) for r in cur.fetchall()]
+        return jsonify({'success': True, 'clients_all': clients_all, 'selected': selected, 'statements': stmts,
+                        'parties': sorted(parties.values(), key=lambda x: -x['amount']),
+                        'payers': sorted(payers.values(), key=lambda x: (x['client'] is not None, -x['amount'])),
+                        'payer_rules': rules, 'bank_periods': [{'from': a, 'to': b} for a, b in sorted(bank)],
+                        'sales_from': min(sales_days) if sales_days else None, 'sales_to': max(sales_days) if sales_days else None,
+                        'last_outstanding': last})
+    finally:
+        conn.close()
+
+
+@app.route('/receivables/clients', methods=['POST'])
+def receivables_clients():
+    """{"add": [names], "remove": [names]} - clients whose receivables are worked out."""
+    b = request.get_json(silent=True) or {}
+    conn = _report_conn()
+    try:
+        now = _ist_now().isoformat(timespec='seconds')
+        for n in b.get('add') or []:
+            n = str(n or '').strip()
+            if n:
+                conn.execute('INSERT INTO rcv_clients (name, added_at, active) VALUES (?,?,1) '
+                             'ON CONFLICT(name) DO UPDATE SET active = 1', (n, now))
+        for n in b.get('remove') or []:
+            conn.execute('UPDATE rcv_clients SET active = 0 WHERE name = ?', (str(n or '').strip(),))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/receivables/party_map', methods=['POST'])
+def receivables_party_map():
+    """{"rows": [{"party": <Sales Report party name>, "client": <client or null to remove>}]}"""
+    conn = _report_conn()
+    try:
+        now = _ist_now().isoformat(timespec='seconds')
+        n = 0
+        for r in (request.get_json(silent=True) or {}).get('rows') or []:
+            k = _rcv_key(r.get('party'))
+            if not k:
+                continue
+            if r.get('client'):
+                conn.execute('INSERT OR REPLACE INTO rcv_party_map (party_key, party_name, client_name, updated_at) VALUES (?,?,?,?)',
+                             (k, str(r.get('party')).strip(), str(r['client']).strip(), now))
+            else:
+                conn.execute('DELETE FROM rcv_party_map WHERE party_key = ?', (k,))
+            n += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True, 'saved': n})
+
+
+@app.route('/receivables/payer_map', methods=['POST'])
+def receivables_payer_map():
+    """{"rows": [{"pattern": <text in the bank remarks, e.g. ZOMATO HYPERPURE>, "client": <client or null to remove>,
+    "old_pattern": <optional, when the text is edited>}]}"""
+    conn = _report_conn()
+    try:
+        now = _ist_now().isoformat(timespec='seconds')
+        n = 0
+        for r in (request.get_json(silent=True) or {}).get('rows') or []:
+            p = ' '.join(str(r.get('pattern') or '').upper().split())
+            old = ' '.join(str(r.get('old_pattern') or '').upper().split())
+            if old and old != p:
+                conn.execute('DELETE FROM rcv_payer_map WHERE pattern = ?', (old,))
+            if not p:
+                continue
+            if r.get('client'):
+                if len(p) < 3:
+                    return jsonify({'success': False, 'message': 'The bank text must be at least 3 letters'}), 400
+                conn.execute('INSERT OR REPLACE INTO rcv_payer_map (pattern, client_name, updated_at) VALUES (?,?,?)',
+                             (p, str(r['client']).strip(), now))
+            else:
+                conn.execute('DELETE FROM rcv_payer_map WHERE pattern = ?', (p,))
+            n += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True, 'saved': n})
+
+
+@app.route('/receivables/opening', methods=['POST'])
+def receivables_opening():
+    """{"rows": [{"client", "as_of": yyyy-MM-dd, "outstanding"}]} - outstanding entered by hand for a reference date."""
+    conn = _report_conn()
+    try:
+        now = _ist_now().isoformat(timespec='seconds')
+        n = 0
+        for r in (request.get_json(silent=True) or {}).get('rows') or []:
+            d = _to_iso_date(r.get('as_of'))
+            c = str(r.get('client') or '').strip()
+            if not d or not c or r.get('outstanding') in (None, ''):
+                continue
+            conn.execute('INSERT OR REPLACE INTO rcv_balances (client_name, as_of, outstanding, kind, saved_at) VALUES (?,?,?,?,?)',
+                         (c, d, _num(r.get('outstanding')), 'entered', now))
+            n += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True, 'saved': n})
+
+
+def _rcv_compute(end, start=None, save=False, clients=None):
+    """Receivable of each selected client on the end date:
+      base     = last saved outstanding (entered, or saved by an earlier calculation) before the period
+      billed   = Sales Report invoices of the client's party names, control date after the base date up to the end
+      paid     = bank deposits matching the client's bank texts, after the base date up to the end
+      outstanding on the end date = base + billed - paid  (saved: it is the base next time)"""
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        if clients is None:
+            cur.execute('SELECT name FROM rcv_clients WHERE active = 1 ORDER BY name COLLATE NOCASE')
+            clients = [r[0] for r in cur.fetchall()]
+        party_map, payer_map = _rcv_maps(cur)
+        bank, sales_days = _rcv_coverage(cur)
+        cur.execute("SELECT party, control_date, invoice_no, amount FROM gpm_report_invoices WHERE report_type = 'sales' "
+                    "AND control_date <= ?", (end,))
+        inv = {}
+        for p, d, no, amt in cur.fetchall():
+            c = party_map.get(_rcv_key(p))
+            if c:
+                inv.setdefault(c, []).append((d, no, str(p or '').strip(), _num(amt)))
+        cur.execute('SELECT txn_date, remarks, deposit, txn_id FROM rcv_bank_txns WHERE deposit > 0 AND txn_date <= ?', (end,))
+        pay, unmatched = {}, {}
+        all_deps = cur.fetchall()
+        for d, rem, dep, tid in all_deps:
+            c, pat = _rcv_payer_client(rem, payer_map)
+            if c:
+                pay.setdefault(c, []).append((d, rem, dep, tid))
+        now = _ist_now().isoformat(timespec='seconds')
+        out, needs_opening = [], []
+        for c in clients:
+            if start:
+                cur.execute('SELECT as_of, outstanding, kind FROM rcv_balances WHERE client_name = ? AND as_of < ? '
+                            'ORDER BY as_of DESC LIMIT 1', (c, start))
+            else:
+                cur.execute('SELECT as_of, outstanding, kind FROM rcv_balances WHERE client_name = ? AND as_of < ? '
+                            'ORDER BY as_of DESC LIMIT 1', (c, end))
+            b = cur.fetchone()
+            row = {'client': c, 'end': end}
+            lo = start if start else None
+            if b:
+                base_date, base_amt, kind = b
+                lo = _shift_date(base_date, 1)
+                row.update({'base_date': base_date, 'base_amount': round(base_amt, 2), 'base_kind': kind})
+            else:
+                needs_opening.append(c)
+                row.update({'base_date': None, 'base_amount': None, 'base_kind': None})
+                lo = lo or end
+            row['from'] = lo
+            bills = sorted(x for x in inv.get(c, []) if lo <= x[0] <= end)
+            pays = sorted(x for x in pay.get(c, []) if lo <= x[0] <= end)
+            billed = sum(x[3] for x in bills)
+            paid = sum(x[2] for x in pays)
+            row.update({'billed': round(billed, 2), 'paid': round(paid, 2), 'invoices': len(bills), 'payments': len(pays),
+                        'bills': [{'date': d, 'invoice': no, 'party': p, 'amount': round(a, 2)} for d, no, p, a in bills],
+                        'paid_list': [{'date': d, 'remarks': r, 'amount': round(a, 2)} for d, r, a, _t in pays],
+                        'parties_mapped': sum(1 for v in party_map.values() if v == c),
+                        'bank_texts_mapped': sum(1 for _p, v in payer_map if v == c)})
+            # data gaps in the period
+            days = _date_range(lo, end) if lo <= end else []
+            row['sales_days_missing'] = [d for d in days if d not in sales_days]
+            row['bank_days_missing'] = [d for d in days if not any(a <= d <= z for a, z in bank)]
+            # invoice-wise status; with client statements, what the client kept back (TDS, debit notes) on paid invoices
+            st = _rcv_invoice_status(cur, c, end, party_map, payer_map)
+            ded = _rcv_deductions(st, lo, end)
+            deducted = round(sum(ded.values()), 2)
+            # a payment in the client statement on a day with no bank statement uploaded: counted from the statement
+            extra = [g for g in st['payments_check'] if not g['in_bank'] and g['date'] and lo <= g['date'] <= end
+                     and not any(a <= g['date'] <= z for a, z in bank)]
+            if extra:
+                paid += sum(g['amount'] for g in extra)
+                row['paid'] = round(paid, 2)
+                row['payments'] += len(extra)
+                row['paid_list'] += [{'date': g['date'], 'remarks': f"From client statement (no bank statement for this day), UTR {g['utr']}",
+                                      'amount': g['amount']} for g in extra]
+            row.update({'deducted': deducted, 'deductions': ded, 'invoice_mode': st['mode'], 'invoice_summary': st['summary'],
+                        'statement_upto': st.get('statement_upto'),
+                        'payments_not_in_bank': sum(1 for g in st['payments_check'] if not g['in_bank'])})
+            if b:
+                row['outstanding'] = round(base_amt + billed - paid - deducted, 2)
+                if save:
+                    cur.execute('INSERT OR REPLACE INTO rcv_balances (client_name, as_of, outstanding, kind, base_date, base_amount, '
+                                'billed, paid, saved_at, deducted) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                (c, end, row['outstanding'], 'calculated', base_date, base_amt, billed, paid, now, deducted))
+                    row['saved'] = True
+            else:
+                row['outstanding'] = None
+            out.append(row)
+        if save:
+            conn.commit()
+        for d, rem, dep, tid in all_deps:
+            if (not start or d >= start) and d <= end and not _rcv_payer_client(rem, payer_map)[0]:
+                pat, label = _rcv_payer(rem)
+                u = unmatched.setdefault(pat, {'pattern': pat, 'label': label, 'count': 0, 'amount': 0.0, 'example': rem})
+                u['count'] += 1
+                u['amount'] += dep
+        tot = {'billed': round(sum(r['billed'] for r in out), 2), 'paid': round(sum(r['paid'] for r in out), 2),
+               'deducted': round(sum(r.get('deducted') or 0 for r in out), 2),
+               'pending_invoices': round(sum((r.get('invoice_summary') or {}).get('pending_amount', 0) for r in out), 2),
+               'outstanding': round(sum(r['outstanding'] or 0 for r in out), 2), 'clients': len(out)}
+        return {'end': end, 'start': start, 'rows': out, 'needs_opening': needs_opening, 'totals': tot,
+                'unmatched_deposits': sorted(({**u, 'amount': round(u['amount'], 2)} for u in unmatched.values()),
+                                             key=lambda u: -u['amount'])[:100]}
+    finally:
+        conn.close()
+
+
+@app.route('/receivables/calculate', methods=['GET', 'POST'])
+def receivables_calculate():
+    """GET ?end=yyyy-MM-dd&start=<optional> -> preview (nothing saved).
+    POST {"end", "start"} -> worked out and the outstanding of each client saved for the end date."""
+    b = request.get_json(silent=True) or {} if request.method == 'POST' else {}
+    end = _to_iso_date(b.get('end') or request.args.get('end')) or _ist_now().strftime('%Y-%m-%d')
+    start = _to_iso_date(b.get('start') or request.args.get('start') or '') or None
+    if start and start > end:
+        return jsonify({'success': False, 'message': 'Start date is after the end date'}), 400
+    return jsonify({'success': True, **_rcv_compute(end, start, save=request.method == 'POST')})
+
+
+@app.route('/receivables/history', methods=['GET'])
+def receivables_history():
+    """?client=<optional> -> saved outstanding (entered and calculated), newest first."""
+    c = request.args.get('client')
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        q = 'SELECT client_name, as_of, outstanding, kind, base_date, base_amount, billed, paid, saved_at, deducted FROM rcv_balances'
+        cur.execute(q + (' WHERE client_name = ?' if c else '') + ' ORDER BY as_of DESC, client_name', ((c,) if c else ()))
+        rows = [dict(zip(('client', 'as_of', 'outstanding', 'kind', 'base_date', 'base_amount', 'billed', 'paid', 'saved_at',
+                          'deducted'), r))
+                for r in cur.fetchall()]
+        return jsonify({'success': True, 'rows': rows})
+    finally:
+        conn.close()
+
+
+@app.route('/receivables/history/delete', methods=['POST'])
+def receivables_history_delete():
+    """{"client", "as_of"} - remove a saved outstanding (e.g. worked out with missing data)."""
+    b = request.get_json(silent=True) or {}
+    conn = _report_conn()
+    try:
+        conn.execute('DELETE FROM rcv_balances WHERE client_name = ? AND as_of = ?', (b.get('client'), _to_iso_date(b.get('as_of'))))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/receivables/export', methods=['GET'])
+def receivables_export():
+    end = _to_iso_date(request.args.get('end')) or _ist_now().strftime('%Y-%m-%d')
+    start = _to_iso_date(request.args.get('start') or '') or None
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    import io as _io
+    from flask import send_file
+    r = _rcv_compute(end, start, save=False)
+    wb = Workbook()
+    bold, fill = Font(bold=True), PatternFill('solid', fgColor='DDE3F0')
+
+    def sheet(title, headers, rows, first=False):
+        ws = wb.active if first else wb.create_sheet()
+        ws.title = title
+        ws.append(headers)
+        for cc in ws[1]:
+            cc.font, cc.fill = bold, fill
+        for row in rows:
+            ws.append(row)
+        for col in ws.columns:
+            width = max(len(str(x.value)) if x.value is not None else 0 for x in col)
+            ws.column_dimensions[col[0].column_letter].width = min(max(10, width + 2), 60)
+        ws.freeze_panes = 'A2'
+    sheet('Receivables', ['Client', 'Base date', 'Base outstanding', 'From', 'To', 'Billed', 'Paid', 'TDS', 'Debit notes',
+                          'Other difference', 'Outstanding', 'Pending invoices (amount)', 'Invoices', 'Payments',
+                          'Sales Report days missing', 'Bank days missing'],
+          [[x['client'], x['base_date'], x['base_amount'], x['from'], x['end'], x['billed'], x['paid'],
+            (x.get('deductions') or {}).get('tds'), (x.get('deductions') or {}).get('debit_notes'),
+            (x.get('deductions') or {}).get('other_diff'), x['outstanding'],
+            (x.get('invoice_summary') or {}).get('pending_amount'), x['invoices'], x['payments'],
+            ', '.join(x['sales_days_missing']), ', '.join(x['bank_days_missing'])] for x in r['rows']],
+          first=True)
+    conn_x = _report_conn()
+    try:
+        cur_x = conn_x.cursor()
+        pm, py = _rcv_maps(cur_x)
+        sts = [_rcv_invoice_status(cur_x, x['client'], end, pm, py) for x in r['rows']]
+    finally:
+        conn_x.close()
+    status_name = {'paid': 'Paid', 'booked': 'Booked by client, not paid', 'pending': 'Not paid / not in statement',
+                   'part paid': 'Part paid'}
+    sheet('Invoice status', ['Client', 'Control date', 'Invoice', 'Party', 'Party PO', 'Billed', 'Status', 'Client booked',
+                             'Received', 'TDS', 'Debit notes', 'Other difference', 'Balance', 'Paid on', 'UTR', 'Matched by'],
+          [[st['client'], i['date'], i['invoice'], i['party'], i['party_po'], i['billed'], status_name.get(i['status'], i['status']),
+            i.get('client_amount'), i['received'], i['tds'], i['debit_notes'], i['other_diff'], i['balance'], i.get('paid_on'),
+            i.get('utr'), i.get('matched_by') or ('oldest first' if st['mode'] != 'statement' else '')]
+           for st in sts for i in st['invoices']])
+    sheet('Statement not matched', ['Client', 'Statement ref', 'Date', 'Types', 'Client amount', 'Debit notes', 'TDS',
+                                    'Received', 'Paid', 'Paid on'],
+          [[st['client'], u['doc_ref'], u['date'], u['types'], u['client_amount'], u['debit_notes'], u['tds'], u['received'],
+            'Yes' if u['paid'] else 'No', u['paid_on']] for st in sts for u in st['unmatched_lines']])
+    sheet('Payment check', ['Client', 'UTR', 'Statement date', 'Statement amount', 'Bank date', 'Bank amount', 'In bank'],
+          [[st['client'], g['utr'], g['date'], g['amount'], g['bank_date'], g['bank_amount'], 'Yes' if g['in_bank'] else 'No']
+           for st in sts for g in st['payments_check']])
+    sheet('Invoices', ['Client', 'Control date', 'Invoice', 'Party (Sales Report)', 'Amount'],
+          [[x['client'], b_['date'], b_['invoice'], b_['party'], b_['amount']] for x in r['rows'] for b_ in x['bills']])
+    sheet('Payments', ['Client', 'Date', 'Bank remarks', 'Amount'],
+          [[x['client'], p['date'], p['remarks'], p['amount']] for x in r['rows'] for p in x['paid_list']])
+    sheet('Unmatched deposits', ['Bank text', 'Deposits', 'Amount', 'Example'],
+          [[u['pattern'], u['count'], u['amount'], u['example']] for u in r['unmatched_deposits']])
+    buf = _io.BytesIO()
+    wb.save(buf)
+    return send_file(_io.BytesIO(buf.getvalue()), as_attachment=True, download_name=f'RECEIVABLES_{end}.xlsx',
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+# ---------- Receivables: client statements (Zomato payment advice, Zepto ledger) -> invoice-wise status ----------
+def _setup_rcv_statements():
+    conn = _report_conn()
+    try:
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_stmt_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, client_name TEXT, src TEXT, filename TEXT, uploaded_at TEXT,
+            rows INTEGER, new_rows INTEGER, date_from TEXT, date_to TEXT)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_stmt_lines (
+            line_key TEXT PRIMARY KEY, client_name TEXT, src TEXT, kind TEXT, sub_type TEXT, ref TEXT, doc_ref TEXT,
+            doc_date TEXT, amount REAL, tds REAL, net REAL, utr TEXT, settle_date TEXT, cleared INTEGER,
+            clearing_doc TEXT, held INTEGER DEFAULT 0, upload_id INTEGER)''')
+        conn.execute('CREATE INDEX IF NOT EXISTS ix_rcv_stmt_client ON rcv_stmt_lines (client_name, doc_ref)')
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_stmt_mappings (
+            client_name TEXT PRIMARY KEY, mapping TEXT, updated_at TEXT)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS rcv_stmt_links (
+            client_name TEXT, doc_ref TEXT, invoice_no TEXT, updated_at TEXT, PRIMARY KEY (client_name, doc_ref))''')
+        cols = {r[1] for r in conn.execute('PRAGMA table_info(rcv_balances)').fetchall()}
+        if 'deducted' not in cols:
+            conn.execute('ALTER TABLE rcv_balances ADD COLUMN deducted REAL')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _rcv_ref_base(s):
+    """'CPCHR27-GRN-4687939-1' -> 'CPCHR27-GRN-4687939'; '161851_QD' -> '161851'; '10382' -> '10382'."""
+    if s is None:
+        return ''
+    if isinstance(s, float) and s.is_integer():
+        s = int(s)
+    t = str(s).strip().upper()
+    t = _re.sub(r'^(.*-(?:GRN|PO)-\d+)-\d{1,3}$', r'\1', t)
+    t = _re.sub(r'_(QD|PD|DN|CN|[A-Z]{1,3}D)$', '', t)
+    return t
+
+
+def _rcv_date2(v):
+    """Dates in client statements: '20-11-2026', '5:30 am, 25 Oct 2026', '25 Oct 2026', Excel dates."""
+    if v is None or v == '':
+        return None
+    if hasattr(v, 'strftime'):
+        return v.strftime('%Y-%m-%d')
+    s = str(v).strip()
+    if ',' in s:
+        s = s.split(',')[-1].strip()
+    for fmt in ('%d %b %Y', '%d-%m-%Y', '%d/%m/%Y', '%Y-%m-%d', '%d-%b-%Y', '%d/%b/%Y', '%d %B %Y', '%d-%m-%y', '%d/%m/%y'):
+        try:
+            return datetime.strptime(s[:20].strip(), fmt).strftime('%Y-%m-%d')
+        except ValueError:
+            continue
+    return _rcv_date(s)
+
+
+def _rcv_read_table(raw, filename):
+    """CSV or Excel -> list of rows (lists of cell values)."""
+    import io as _io
+    name = str(filename or '').lower()
+    if name.endswith('.csv') or not raw[:4] == b'PK\x03\x04':
+        import csv as _csv
+        text = None
+        for enc in ('utf-8-sig', 'cp1252', 'latin-1'):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        return [r for r in _csv.reader(_io.StringIO(text or ''))]
+    from openpyxl import load_workbook
+    wb = load_workbook(_io.BytesIO(raw), data_only=True, read_only=True)
+    rows = []
+    for ws in wb.worksheets:
+        rows.extend([list(r) for r in ws.iter_rows(values_only=True)])
+    return rows
+
+
+def _rcv_hkey(v):
+    return _re.sub(r'[^a-z0-9]', '', str(v or '').lower())
+
+
+def _rcv_parse_statement(raw, filename, mapping=None):
+    """-> (src, lines). src 'zomato' (payment advice), 'zepto' (vendor ledger) or 'generic' (any other client's
+    ledger / payment advice, columns found by name or chosen by hand)."""
+    rows = _rcv_read_table(raw, filename)
+    if not mapping:
+        for i, r in enumerate(rows[:40]):
+            keys = [_rcv_hkey(v) for v in r]
+            if 'transactionnumber' in keys and 'netpayout' in keys:
+                return 'zomato', _rcv_parse_zomato(rows[i + 1:], keys)
+            if 'typedescription' in keys and 'clearingdoc' in keys:
+                return 'zepto', _rcv_parse_zepto(rows[i + 1:], keys)
+    return 'generic', _rcv_parse_generic(rows, mapping)
+
+
+def _rcv_parse_zomato(rows, keys):
+    def g(r, k):
+        j = keys.index(k) if k in keys else None
+        return r[j] if j is not None and j < len(r) else None
+    out = []
+    for r in rows:
+        tn = str(g(r, 'transactionnumber') or '').strip()
+        if not tn:
+            continue
+        typ = str(g(r, 'transactiontype') or '').strip().upper()
+        rtype = str(g(r, 'transactionreferencetype') or '').strip().upper()
+        ref = str(g(r, 'transactionreferencenumber') or '').strip()
+        amt, tds, net = _rcv_amount(g(r, 'transactionamount')), _rcv_amount(g(r, 'tdsamount')), _rcv_amount(g(r, 'netpayout'))
+        hold = str(g(r, 'holdreverse') or '').strip()
+        held = 1 if hold not in ('', '-') else 0
+        utr = str(g(r, 'utrnumber') or '').strip()
+        utr = '' if utr in ('-',) else utr
+        settle = _rcv_date2(g(r, 'actualpayoutdate')) or _rcv_date2(g(r, 'payoutdate'))
+        doc_date = _rcv_date2(g(r, 'transactiondate'))
+        if rtype == 'INVOICE' or (typ.startswith('GRN') and not rtype.startswith('GRN')):
+            kind, doc_ref, amount = 'invoice', _rcv_ref_base(tn), amt
+        elif typ in ('DN', 'CN') or 'NOTE' in typ or rtype.startswith('GRN'):
+            kind, doc_ref, amount = 'dn', _rcv_ref_base(ref), -amt
+        else:
+            kind, doc_ref, amount = 'other', _rcv_ref_base(ref or tn), -amt
+        out.append({'key': f'zomato|{tn}|{typ}', 'kind': kind, 'sub_type': typ, 'ref': tn, 'doc_ref': doc_ref,
+                    'doc_date': doc_date, 'amount': round(amount, 2), 'tds': round(-tds, 2), 'net': round(net, 2), 'utr': utr,
+                    'settle_date': settle, 'cleared': 1 if (utr and settle and not held) else 0, 'clearing_doc': utr,
+                    'held': held})
+    return out
+
+
+def _rcv_parse_zepto(rows, keys):
+    def g(r, k):
+        j = keys.index(k) if k in keys else None
+        return r[j] if j is not None and j < len(r) else None
+    out, seen = [], {}
+    for r in rows:
+        typ = str(g(r, 'typedescription') or '').strip().upper()
+        if not typ or typ.startswith('OPENING') or typ.startswith('CLOSING'):
+            continue
+        docno = str(g(r, 'documentno') or '').strip()
+        ref = str(g(r, 'referenceno') or '').strip()
+        acct = str(g(r, 'account') or '').strip()
+        amt = _rcv_amount(g(r, 'amount'))
+        clr = str(g(r, 'clearingdoc') or '').strip()
+        settle = _rcv_date2(g(r, 'clearingdate')) if clr else None
+        doc_date = _rcv_date2(g(r, 'documentdate')) or _rcv_date2(g(r, 'postingdate'))
+        utr = str(g(r, 'utrno') or '').strip()
+        if typ == 'INVOICE':
+            kind, doc_ref, amount = 'invoice', _rcv_ref_base(ref), -amt
+            key = f'zepto|{acct}|{docno}|{ref}'
+        elif typ.startswith('PAYMENT'):
+            kind, doc_ref, amount = 'payment', None, amt
+            n = seen.get((docno, amt), 0)
+            seen[(docno, amt)] = n + 1
+            key = f'zepto|{acct}|PAY|{docno}|{amt:.2f}|{n}'
+            settle = settle or _rcv_date2(g(r, 'postingdate'))
+        else:  # debit notes (quantity / price), credit notes, others: what they cut from the invoice
+            kind, doc_ref, amount = 'dn', _rcv_ref_base(ref), amt
+            key = f'zepto|{acct}|{docno}|{ref}'
+        out.append({'key': key, 'kind': kind, 'sub_type': typ, 'ref': ref or docno, 'doc_ref': doc_ref, 'doc_date': doc_date,
+                    'amount': round(amount, 2), 'tds': 0.0, 'net': None, 'utr': utr, 'settle_date': settle,
+                    'cleared': 1 if clr else 0, 'clearing_doc': clr, 'held': 0})
+    return out
+
+
+_RCV_GEN_COLS = {
+    'ref': ('invoice no', 'invoice number', 'bill no', 'bill number', 'reference no', 'reference number', 'ref no', 'ref',
+            'reference', 'vendor invoice', 'supplier invoice', 'invoice', 'voucher no', 'vch no', 'document no', 'doc no', 'grn no', 'po no'),
+    'date': ('invoice date', 'document date', 'bill date', 'voucher date', 'transaction date', 'posting date', 'txn date', 'date'),
+    'type': ('type/description', 'transaction type', 'voucher type', 'vch type', 'document type', 'doc type', 'type', 'description',
+             'particulars', 'particular', 'narration', 'remarks'),
+    'debit': ('debit', 'dr amount', 'dr'),
+    'credit': ('credit', 'cr amount', 'cr'),
+    'amount': ('net amount', 'invoice amount', 'amount', 'value', 'total'),
+    'utr': ('utr no', 'utr number', 'utr', 'cheque no', 'chq no', 'payment reference'),
+    'tds': ('tds amount', 'tds'),
+    'cleared': ('clearing doc', 'clearing date', 'payment date', 'paid on', 'settled on', 'settlement date', 'status'),
+}
+
+
+def _rcv_gen_detect(header):
+    h = [str(v or '').strip().lower() for v in header]
+    found = {}
+    for k, names in _RCV_GEN_COLS.items():
+        for n in names:
+            j = next((j for j, c in enumerate(h) if c and j not in found.values() and (c == n or (len(n) > 3 and n in c))), None)
+            if j is not None:
+                found[k] = j
+                break
+    return found
+
+
+def _rcv_parse_generic(rows, mapping=None):
+    """Any client ledger / payment advice (CSV or Excel). Columns are found by their names; `mapping`
+    ({"ref": "<header>", "date":..., "type":..., "debit":..., "credit":..., "amount":..., "utr":..., "tds":...}) overrides."""
+    hdr_i, cols = None, None
+    for i, r in enumerate(rows[:40]):
+        if mapping:
+            h = [str(v or '').strip().lower() for v in r]
+            m = {k: h.index(str(v).strip().lower()) for k, v in mapping.items() if v and str(v).strip().lower() in h}
+            if 'ref' in m and ({'amount', 'debit', 'credit'} & set(m)):
+                hdr_i, cols = i, m
+                break
+            continue
+        f = _rcv_gen_detect(r)
+        if 'ref' in f and ({'amount', 'debit', 'credit'} & set(f)) and len(f) >= 3:
+            hdr_i, cols = i, f
+            break
+    if hdr_i is None:
+        best = max(rows[:40], key=lambda r: sum(1 for v in r if str(v or '').strip()), default=[])
+        e = ValueError('Could not find the columns in this file - choose which column is the invoice / reference number '
+                       'and which is the amount.')
+        e.headers = [str(v).strip() for v in best if str(v or '').strip()]
+        raise e
+
+    def g(r, k):
+        j = cols.get(k)
+        return r[j] if j is not None and j < len(r) else None
+    out, seen = [], {}
+    pay_words = ('PAYMENT', 'RECEIPT', 'NEFT', 'RTGS', 'IMPS', 'UPI', 'BANK', 'CHEQUE', 'CHQ', 'REMITTANCE', 'PAYOUT')
+    note_words = ('DEBIT NOTE', 'CREDIT NOTE', 'DEBIT_NOTE', 'CREDIT_NOTE', 'DEDUCTION', 'SHORT', 'RETURN', 'PENALTY',
+                  'DISCOUNT', 'TDS')
+    for r in rows[hdr_i + 1:]:
+        if not r or all(v in (None, '') for v in r):
+            continue
+        typ = ' '.join(str(g(r, 'type') or '').upper().split())
+        if any(w in typ for w in ('OPENING', 'CLOSING', 'GRAND TOTAL')) or typ == 'TOTAL':
+            continue
+        ref = str(g(r, 'ref') or '').strip()
+        if isinstance(g(r, 'ref'), float) and float(g(r, 'ref')).is_integer():
+            ref = str(int(g(r, 'ref')))
+        dr, cr, am = _rcv_amount(g(r, 'debit')), _rcv_amount(g(r, 'credit')), _rcv_amount(g(r, 'amount'))
+        amt = abs(am) if am else abs(cr or dr)
+        if not amt:
+            continue
+        utr = str(g(r, 'utr') or '').strip()
+        d = _rcv_date2(g(r, 'date'))
+        words = re_words = ' ' + _re.sub(r'[^A-Z ]', ' ', typ) + ' '
+        if any(w in typ for w in note_words) or ' DN ' in re_words or ' CN ' in re_words or _re.search(r'_(QD|PD|DN|CN)$', ref.upper()):
+            kind = 'dn'
+            # a credit note in our favour (they owe more) is negative
+            amount = -amt if ('CREDIT NOTE' in typ or 'CREDIT_NOTE' in typ) else amt
+        elif any(w in typ for w in pay_words) or (not ref and utr):
+            kind, amount = 'payment', amt
+        elif ref:
+            kind, amount = 'invoice', amt
+        else:
+            continue
+        clr_raw = g(r, 'cleared')
+        clr = str(clr_raw or '').strip()
+        if 'cleared' in cols:
+            st = clr.upper()
+            cleared = 1 if clr and not any(w in st for w in ('OPEN', 'PENDING', 'UNPAID', 'DUE', 'NOT')) else 0
+            settle = (_rcv_date2(clr_raw) if cleared else None) or (d if cleared else None)
+        else:
+            cleared, settle = -1, None  # not in the file: worked out later (payments on the oldest invoices)
+        if kind == 'payment':
+            cleared, settle = 1, d
+        n = seen.get((kind, ref, amt, d), 0)
+        seen[(kind, ref, amt, d)] = n + 1
+        tds = _rcv_amount(g(r, 'tds'))
+        out.append({'key': f'generic|{kind}|{ref}|{d}|{amt:.2f}|{utr}|{n}', 'kind': kind, 'sub_type': typ[:40] or kind.upper(),
+                    'ref': ref, 'doc_ref': _rcv_ref_base(ref) if kind != 'payment' else None, 'doc_date': d,
+                    'amount': round(amount, 2), 'tds': round(abs(tds), 2) if tds else 0.0, 'net': None, 'utr': utr,
+                    'settle_date': settle, 'cleared': cleared, 'clearing_doc': clr if 'cleared' in cols else '', 'held': 0})
+    return out
+
+
+def _rcv_fifo_generic(lines, end):
+    """Generic ledger with no paid / cleared column: its payments clear its invoices oldest first."""
+    gen = [l for l in lines if l['src'] == 'generic']
+    if not any(l['kind'] == 'invoice' and l['cleared'] == -1 for l in gen):
+        return
+    pays = sorted((l for l in gen if l['kind'] == 'payment' and (l['doc_date'] or '') <= end), key=lambda l: l['doc_date'] or '')
+    dn = {}
+    for l in gen:
+        if l['kind'] == 'dn' and l['doc_ref']:
+            dn[l['doc_ref']] = dn.get(l['doc_ref'], 0.0) + l['amount'] + (l['tds'] or 0)
+    invs = sorted((l for l in gen if l['kind'] == 'invoice' and l['cleared'] == -1), key=lambda l: (l['doc_date'] or '', l['ref']))
+    pi, left = 0, 0.0
+    for inv in invs:
+        due = inv['amount'] - dn.get(inv['doc_ref'], 0.0) - (inv['tds'] or 0)
+        inv['cleared'], inv['settle_date'] = 0, None
+        while due > 0.5:
+            if left <= 0.005:
+                if pi >= len(pays):
+                    break
+                left = pays[pi]['amount']
+                pi += 1
+            take = min(left, due)
+            left -= take
+            due -= take
+        if due <= 0.5:
+            inv['cleared'] = 1
+            inv['settle_date'] = pays[pi - 1]['doc_date'] if pi else inv['doc_date']
+    for l in gen:  # notes follow their invoice
+        if l['cleared'] == -1:
+            l['cleared'] = 0
+
+
+@app.route('/receivables/statement', methods=['POST'])
+def receivables_statement_upload():
+    """{"client", "filename", "file_b64"} - a client's payment advice / ledger. The same line uploaded again is kept once
+    (a later file updates it, e.g. an invoice that is now cleared)."""
+    import base64
+    b = request.get_json(silent=True) or {}
+    client = str(b.get('client') or '').strip()
+    if not client:
+        return jsonify({'success': False, 'message': 'Choose the client this statement belongs to'}), 400
+    raw = base64.b64decode(b.get('file_b64') or '')
+    mapping = b.get('mapping') if isinstance(b.get('mapping'), dict) else None
+    try:
+        try:
+            src, lines = _rcv_parse_statement(raw, b.get('filename'), mapping)
+        except ValueError:
+            saved = None
+            if not mapping:  # columns chosen earlier for this client's ledger
+                conn0 = _report_conn()
+                try:
+                    r0 = conn0.execute('SELECT mapping FROM rcv_stmt_mappings WHERE client_name = ?', (client,)).fetchone()
+                    saved = json.loads(r0[0]) if r0 and r0[0] else None
+                finally:
+                    conn0.close()
+            if not saved:
+                raise
+            src, lines = _rcv_parse_statement(raw, b.get('filename'), saved)
+        if mapping and lines:
+            conn0 = _report_conn()
+            try:
+                conn0.execute('INSERT OR REPLACE INTO rcv_stmt_mappings (client_name, mapping, updated_at) VALUES (?,?,?)',
+                              (client, json.dumps(mapping), _ist_now().isoformat(timespec='seconds')))
+                conn0.commit()
+            finally:
+                conn0.close()
+    except Exception as e:
+        hdrs = getattr(e, 'headers', None)
+        return jsonify({'success': False, 'message': f'Could not read the statement: {e}',
+                        **({'needs_mapping': True, 'headers': hdrs} if hdrs else {})}), 400
+    if not lines:
+        return jsonify({'success': False, 'message': 'No lines found in the statement'}), 400
+    dates = sorted(d for d in (l['doc_date'] or l['settle_date'] for l in lines) if d)
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        now = _ist_now().isoformat(timespec='seconds')
+        cur.execute('INSERT INTO rcv_stmt_uploads (client_name, src, filename, uploaded_at, rows, new_rows, date_from, date_to) '
+                    'VALUES (?,?,?,?,?,?,?,?)', (client, src, b.get('filename'), now, len(lines), 0,
+                                                 dates[0] if dates else None, dates[-1] if dates else None))
+        uid = cur.lastrowid
+        new = 0
+        for l in lines:
+            cur.execute('SELECT 1 FROM rcv_stmt_lines WHERE line_key = ?', (l['key'],))
+            new += 0 if cur.fetchone() else 1
+            cur.execute('INSERT OR REPLACE INTO rcv_stmt_lines (line_key, client_name, src, kind, sub_type, ref, doc_ref, doc_date, '
+                        'amount, tds, net, utr, settle_date, cleared, clearing_doc, held, upload_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (l['key'], client, src, l['kind'], l['sub_type'], l['ref'], l['doc_ref'], l['doc_date'], l['amount'],
+                         l['tds'], l['net'], l['utr'], l['settle_date'], l['cleared'], l['clearing_doc'], l['held'], uid))
+        cur.execute('UPDATE rcv_stmt_uploads SET new_rows = ? WHERE id = ?', (new, uid))
+        conn.commit()
+    finally:
+        conn.close()
+    kinds = {}
+    for l in lines:
+        kinds[l['kind']] = kinds.get(l['kind'], 0) + 1
+    label = {'zomato': 'Zomato payment advice', 'zepto': 'Zepto ledger', 'generic': 'Client ledger'}[src]
+    return jsonify({'success': True, 'src': src, 'rows': len(lines), 'new': new, 'kinds': kinds,
+                    'message': f'{label} saved for {client}: {len(lines)} lines ({new} new)'
+                               + (f', {dates[0]} to {dates[-1]}' if dates else '')})
+
+
+@app.route('/receivables/statement/delete', methods=['POST'])
+def receivables_statement_delete():
+    """{"upload_id"} - remove the lines last saved from that file."""
+    uid = (request.get_json(silent=True) or {}).get('upload_id')
+    conn = _report_conn()
+    try:
+        conn.execute('DELETE FROM rcv_stmt_lines WHERE upload_id = ?', (uid,))
+        conn.execute('DELETE FROM rcv_stmt_uploads WHERE id = ?', (uid,))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/receivables/link', methods=['POST'])
+def receivables_link():
+    """{"client", "doc_ref", "invoice_no" (null = remove)} - match a statement line to our invoice by hand."""
+    b = request.get_json(silent=True) or {}
+    c, ref = str(b.get('client') or '').strip(), _rcv_ref_base(b.get('doc_ref'))
+    if not c or not ref:
+        return jsonify({'success': False, 'message': 'client and doc_ref are needed'}), 400
+    conn = _report_conn()
+    try:
+        if b.get('invoice_no'):
+            conn.execute('INSERT OR REPLACE INTO rcv_stmt_links (client_name, doc_ref, invoice_no, updated_at) VALUES (?,?,?,?)',
+                         (c, ref, str(b['invoice_no']).strip(), _ist_now().isoformat(timespec='seconds')))
+        else:
+            conn.execute('DELETE FROM rcv_stmt_links WHERE client_name = ? AND doc_ref = ?', (c, ref))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True})
+
+
+def _rcv_client_invoices(cur, client, party_map, end):
+    cur.execute("SELECT party, control_date, invoice_no, amount, po_number, so_number FROM gpm_report_invoices "
+                "WHERE report_type = 'sales' AND control_date <= ?", (end,))
+    out = {}
+    for p, d, no, amt, po, so in cur.fetchall():
+        if party_map.get(_rcv_key(p)) != client or no in (None, ''):
+            continue
+        k = str(no).strip().upper()
+        if k in out:  # same invoice twice - add up
+            out[k]['billed'] = round(out[k]['billed'] + _num(amt), 2)
+            continue
+        out[k] = {'invoice': str(no).strip(), 'date': d, 'party': str(p or '').strip(), 'billed': round(_num(amt), 2),
+                  'party_po': (str(po).strip() if po else ''), 'order_no': (str(so).strip() if so else '')}
+    return out
+
+
+def _rcv_resolve(cur, client, invs, lines):
+    """Statement reference -> our invoice key. Manual link > Party PO (GRN / PO no.) > invoice no. > order no. >
+    same amount + same branch + near date (Zomato GRN lines only)."""
+    cur.execute('SELECT doc_ref, invoice_no FROM rcv_stmt_links WHERE client_name = ?', (client,))
+    links = {r: str(i).strip().upper() for r, i in cur.fetchall()}
+    by_po, by_ord = {}, {}
+    for k, i in invs.items():
+        if i['party_po']:
+            by_po.setdefault(_rcv_ref_base(i['party_po']), k)
+        if i['order_no']:
+            by_ord.setdefault(str(i['order_no']).strip().upper(), k)
+    refs = {}
+    for l in lines:
+        if l['doc_ref']:
+            refs.setdefault(l['doc_ref'], []).append(l)
+    res = {}
+    for r in refs:
+        if r in links:
+            res[r] = (links[r], 'by hand') if links[r] in invs else (None, 'by hand: invoice not in Sales Report')
+        elif r in by_po:
+            res[r] = (by_po[r], 'Party PO')
+        elif r in invs:
+            res[r] = (r, 'invoice no.')
+        elif r in by_ord:
+            res[r] = (by_ord[r], 'order no.')
+    taken = {v[0] for v in res.values() if v[0]}
+    for r, ls in refs.items():
+        if r in res:
+            continue
+        il = [l for l in ls if l['kind'] == 'invoice' and l['src'] == 'zomato']
+        if not il:
+            continue
+        amt, dd = il[0]['amount'], il[0]['doc_date']
+        branch = r.split('-')[0] if '-' in r else None
+        best = None
+        for k, i in invs.items():
+            if k in taken or abs(i['billed'] - amt) > 1.0:
+                continue
+            if branch and i['party_po'] and '-' in i['party_po'] and i['party_po'].upper().split('-')[0] != branch:
+                continue
+            try:
+                gap = abs((datetime.strptime(i['date'], '%Y-%m-%d') - datetime.strptime(dd, '%Y-%m-%d')).days) if dd and i['date'] else 0
+            except ValueError:
+                gap = 0
+            if gap > 10:
+                continue
+            if best is None or gap < best[0]:
+                best = (gap, k)
+        if best:
+            res[r] = (best[1], 'same amount (check)')
+            taken.add(best[1])
+    return res
+
+
+def _rcv_track_from(cur, client):
+    cur.execute("SELECT as_of, outstanding FROM rcv_balances WHERE client_name = ? AND kind = 'entered' ORDER BY as_of LIMIT 1", (client,))
+    r = cur.fetchone()
+    return (r[0], r[1]) if r else (None, None)
+
+
+def _rcv_bank_for_utr(deps, utr):
+    """Bank deposit for a statement UTR: the full UTR in the remarks, else its last 8 digits."""
+    if not utr:
+        return None
+    u = utr.upper()
+    tail = _re.sub(r'\D', '', u)[-8:]
+    for d in deps:
+        rem = str(d[1] or '').upper()
+        if u in rem:
+            return d
+    if len(tail) == 8:
+        for d in deps:
+            if tail in _re.sub(r'\D', ' ', str(d[1] or '')).split() or tail in str(d[1] or ''):
+                return d
+    return None
+
+
+def _rcv_invoice_status(cur, client, end, party_map, payer_map):
+    """Invoice-wise status of a client on the end date.
+    With client statements: Paid / Booked by client, not paid / Not in client statement, with TDS, debit notes and
+    any other difference. Without: bank payments are put against the oldest invoices first."""
+    invs = _rcv_client_invoices(cur, client, party_map, end)
+    track_from, opening = _rcv_track_from(cur, client)
+    cur.execute('SELECT line_key, src, kind, sub_type, ref, doc_ref, doc_date, amount, tds, net, utr, settle_date, cleared, '
+                'clearing_doc, held FROM rcv_stmt_lines WHERE client_name = ?', (client,))
+    cols = ('key', 'src', 'kind', 'sub_type', 'ref', 'doc_ref', 'doc_date', 'amount', 'tds', 'net', 'utr', 'settle_date',
+            'cleared', 'clearing_doc', 'held')
+    lines = [dict(zip(cols, r)) for r in cur.fetchall()]
+    lines = [l for l in lines if (l['doc_date'] or l['settle_date'] or '') <= end]
+    _rcv_fifo_generic(lines, end)
+    for l in lines:  # cleared after the end date = not cleared yet on that date
+        if l['cleared'] and (not l['settle_date'] or l['settle_date'] > end):
+            l['cleared'] = 0
+    cur.execute('SELECT txn_date, remarks, deposit, txn_id FROM rcv_bank_txns WHERE deposit > 0 AND txn_date <= ?', (end,))
+    deps = cur.fetchall()
+    out = {'client': client, 'end': end, 'track_from': track_from, 'opening': opening,
+           'mode': 'statement' if lines else 'oldest first', 'invoices': [], 'unmatched_lines': [], 'payments_check': []}
+    inv_rows = []
+    if lines:
+        res = _rcv_resolve(cur, client, invs, lines)
+        per = {}
+        unm = {}
+        for l in lines:
+            if l['kind'] == 'payment':
+                continue
+            k = res.get(l['doc_ref'], (None, None))[0] if l['doc_ref'] else None
+            if k:
+                per.setdefault(k, []).append(l)
+            else:
+                unm.setdefault(l['doc_ref'] or l['ref'], []).append(l)
+        how = {v[0]: v[1] for v in res.values() if v[0]}
+        ref_of = {v[0]: r for r, v in res.items() if v[0]}
+        latest_stmt = max((l['doc_date'] or '' for l in lines), default=None)
+        for k, i in invs.items():
+            ls = per.get(k, [])
+            if not ls and abs(i['billed']) < 0.5:
+                continue  # zero-value invoice
+            if not ls and track_from and i['date'] <= track_from:
+                continue  # before the starting outstanding and not in any statement: part of the opening
+            inv_l = [l for l in ls if l['kind'] == 'invoice']
+            src = ls[0]['src'] if ls else None
+            dn = round(sum(l['amount'] for l in ls if l['kind'] != 'invoice'), 2)
+            tds = round(sum(l['tds'] or 0 for l in ls), 2)
+            paid = any(l['cleared'] and not l['held'] for l in inv_l)
+            booked_amt = round(sum(l['amount'] for l in inv_l), 2) if inv_l else None
+            if src == 'zomato':
+                received = round(sum(l['net'] or 0 for l in ls if l['cleared'] and not l['held']), 2)
+            else:
+                received = round((booked_amt or 0) - dn, 2) if paid else 0.0
+            settle = max((l['settle_date'] or '' for l in inv_l if l['cleared']), default='') or None
+            row = {**i, 'statement_ref': ref_of.get(k), 'matched_by': how.get(k), 'client_amount': booked_amt,
+                   'debit_notes': dn, 'tds': tds, 'received': received if paid else 0.0, 'paid_on': settle if paid else None,
+                   'utr': next((l['utr'] for l in inv_l if l['utr']), None) if paid else None}
+            if paid:
+                row['status'] = 'paid'
+                row['other_diff'] = round(i['billed'] - received - tds - dn, 2)
+                row['deducted'] = round(i['billed'] - received, 2)
+                row['balance'] = 0.0
+            elif inv_l:
+                row['status'] = 'booked'
+                row['other_diff'] = 0.0
+                row['deducted'] = 0.0
+                row['due_from_client'] = round((booked_amt or 0) - dn - tds, 2)
+                row['balance'] = i['billed']
+            else:
+                row['status'] = 'pending'
+                row['other_diff'] = row['deducted'] = 0.0
+                row['balance'] = i['billed']
+            inv_rows.append(row)
+        for r, ls in unm.items():
+            inv_l = [l for l in ls if l['kind'] == 'invoice']
+            paid = any(l['cleared'] and not l['held'] for l in inv_l)
+            src = ls[0]['src']
+            out['unmatched_lines'].append({
+                'doc_ref': r, 'date': min((l['doc_date'] or '' for l in ls), default=None),
+                'types': ', '.join(sorted({l['sub_type'] for l in ls})),
+                'client_amount': round(sum(l['amount'] for l in inv_l), 2) if inv_l else None,
+                'debit_notes': round(sum(l['amount'] for l in ls if l['kind'] != 'invoice'), 2),
+                'tds': round(sum(l['tds'] or 0 for l in ls), 2),
+                'received': (round(sum(l['net'] or 0 for l in ls if l['cleared']), 2) if src == 'zomato'
+                             else (round(sum(l['amount'] for l in inv_l) - sum(l['amount'] for l in ls if l['kind'] != 'invoice'), 2)
+                                   if paid else 0.0)),
+                'paid': paid, 'paid_on': max((l['settle_date'] or '' for l in inv_l if l['cleared']), default='') or None,
+                'note': res.get(r, (None, None))[1]})
+        # payments in the statements against the bank statement
+        groups = {}
+        for l in lines:
+            if not l['cleared'] or not l['utr']:
+                continue
+            if l['src'] == 'zomato' and l['kind'] != 'payment':
+                g = groups.setdefault(l['utr'], {'utr': l['utr'], 'date': l['settle_date'], 'amount': 0.0})
+                g['amount'] += l['net'] or 0
+            elif l['src'] != 'zomato' and l['kind'] == 'payment':
+                g = groups.setdefault(l['utr'], {'utr': l['utr'], 'date': l['settle_date'], 'amount': 0.0})
+                g['amount'] += l['amount'] or 0
+        for g in sorted(groups.values(), key=lambda g: g['date'] or ''):
+            d = _rcv_bank_for_utr(deps, g['utr'])
+            g['amount'] = round(g['amount'], 2)
+            g['bank_date'], g['bank_amount'] = (d[0], round(d[2], 2)) if d else (None, None)
+            g['in_bank'] = bool(d) and abs(d[2] - g['amount']) <= 1.0
+            out['payments_check'].append(g)
+        out['statement_upto'] = latest_stmt
+    else:
+        # oldest first: payments after the starting outstanding pay it first, then invoices by control date
+        cur.execute('SELECT txn_date, remarks, deposit FROM rcv_bank_txns WHERE deposit > 0 AND txn_date <= ?' +
+                    (' AND txn_date > ?' if track_from else ''), (end, track_from) if track_from else (end,))
+        pool = sum(dep for d, rem, dep in cur.fetchall() if _rcv_payer_client(rem, payer_map)[0] == client)
+        out['paid_after_opening'] = round(pool, 2)
+        pool -= (opening or 0)
+        out['opening_left'] = round(max(0.0, -pool), 2)  # starting outstanding not yet paid off
+        pool = max(0.0, pool)
+        for k, i in sorted(invs.items(), key=lambda kv: (kv[1]['date'] or '', kv[0])):
+            if (track_from and i['date'] <= track_from) or abs(i['billed']) < 0.5:
+                continue
+            take = max(0.0, min(pool, i['billed']))
+            pool -= take
+            row = {**i, 'received': round(take, 2), 'balance': round(i['billed'] - take, 2), 'debit_notes': 0.0, 'tds': 0.0,
+                   'other_diff': 0.0, 'deducted': 0.0, 'matched_by': None, 'statement_ref': None, 'paid_on': None,
+                   'status': 'paid' if i['billed'] - take <= 0.5 else ('part paid' if take > 0 else 'pending')}
+            inv_rows.append(row)
+        out['unapplied'] = round(pool, 2)  # paid more than all these invoices (advance)
+    inv_rows.sort(key=lambda r: (r['date'] or '', r['invoice']))
+    out['invoices'] = inv_rows
+    s = {'paid': 0, 'booked': 0, 'pending': 0, 'part paid': 0}
+    for r in inv_rows:
+        s[r['status']] = s.get(r['status'], 0) + 1
+    out['summary'] = {
+        'invoices': len(inv_rows), **{k.replace(' ', '_'): v for k, v in s.items()},
+        'pending_amount': round(sum(r['balance'] for r in inv_rows if r['status'] != 'paid'), 2),
+        'booked_amount': round(sum(r['balance'] for r in inv_rows if r['status'] == 'booked'), 2),
+        'not_in_statement_amount': round(sum(r['balance'] for r in inv_rows if r['status'] in ('pending', 'part paid')), 2),
+        'tds': round(sum(r['tds'] for r in inv_rows if r['status'] == 'paid'), 2),
+        'debit_notes': round(sum(r['debit_notes'] for r in inv_rows if r['status'] == 'paid'), 2),
+        'other_diff': round(sum(r['other_diff'] for r in inv_rows if r['status'] == 'paid'), 2),
+        'unmatched_lines': len(out['unmatched_lines']),
+    }
+    return out
+
+
+def _rcv_deductions(st, lo, end):
+    """Amount the client kept back (TDS, debit notes, other differences) on invoices paid between lo and end:
+    it lowers the running outstanding together with the payment."""
+    t = {'tds': 0.0, 'debit_notes': 0.0, 'other_diff': 0.0}
+    if st.get('mode') != 'statement':
+        return t
+    for r in st['invoices']:
+        if r['status'] == 'paid' and r.get('paid_on') and lo <= r['paid_on'] <= end:
+            t['tds'] += r['tds']
+            t['debit_notes'] += r['debit_notes']
+            t['other_diff'] += r['other_diff']
+    for u in st['unmatched_lines']:  # paid lines of invoices not in the Sales Report (older): TDS and debit notes are known
+        if u['paid'] and u.get('paid_on') and lo <= u['paid_on'] <= end:
+            t['tds'] += u['tds']
+            t['debit_notes'] += u['debit_notes']
+    return {k: round(v, 2) for k, v in t.items()}
+
+
+@app.route('/receivables/invoices', methods=['GET'])
+def receivables_invoices():
+    """?client=&end= -> invoice-wise status of one client."""
+    c = str(request.args.get('client') or '').strip()
+    end = _to_iso_date(request.args.get('end')) or _ist_now().strftime('%Y-%m-%d')
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        party_map, payer_map = _rcv_maps(cur)
+        return jsonify({'success': True, **_rcv_invoice_status(cur, c, end, party_map, payer_map)})
+    finally:
+        conn.close()
+
+
+# ---------- Item tags: required on sales / B grade / mandi / dump entries; every purchase entry gets one ----------
+_TAG_REQUIRED_ENDPOINTS = {'/insert_sale': 'Sales', '/insert_b_grade_sale': 'B grade sales',
+                           '/insert_mandi_resale': 'Mandi resale', '/insert_dump_sale': 'Dump sale'}
+
+
+def _setup_entry_tags():
+    conn = get_db()
+    try:
+        cols = {r[1] for r in conn.execute('PRAGMA table_info(vendor_rejections)').fetchall()}
+        if 'item_tag' not in cols:
+            conn.execute('ALTER TABLE vendor_rejections ADD COLUMN item_tag TEXT')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _item_tag_keys(cur, item):
+    canon, aliases = _load_item_catalog(cur)
+    return sorted(_keys_for_item(_resolve_item(item, canon, aliases) or item, aliases))
+
+
+def _item_has_tags(cur, item):
+    keys = _item_tag_keys(cur, item)
+    if not keys:
+        return False
+    ph = ','.join('?' * len(keys))
+    cur.execute(f"SELECT 1 FROM purchases WHERE norm_item(item) IN ({ph}) AND item_tag IS NOT NULL AND TRIM(item_tag) <> '' LIMIT 1",
+                keys)
+    return cur.fetchone() is not None
+
+
+def _next_purchase_tag(cur, vendor, item, day_iso, taken=()):
+    """Same format as the Generate button of Purchase Entry: VENDOR(3)-ITEM(3)-ddMMyy-serial."""
+    v = str(vendor or '').strip().ljust(3, 'X')[:3].upper()
+    i = str(item or '').strip().ljust(3, 'X')[:3].upper()
+    try:
+        day = datetime.strptime(day_iso, '%Y-%m-%d').strftime('%d%m%y')
+    except (TypeError, ValueError):
+        day = _ist_now().strftime('%d%m%y')
+    prefix = f'{v}-{i}-{day}'
+    cur.execute('SELECT item_tag FROM purchases WHERE item_tag LIKE ?', (prefix + '-%',))
+    mx = 0
+    for (t,) in cur.fetchall():
+        try:
+            mx = max(mx, int(str(t).split('-')[-1]))
+        except (TypeError, ValueError):
+            continue
+    n = mx + 1
+    while f'{prefix}-{n:04d}' in taken:
+        n += 1
+    return f'{prefix}-{n:04d}'
+
+
+@app.before_request
+def _enforce_entry_tags():
+    """Purchase entry without a tag: one is made (every purchase entry has a tag).
+    Sales / B grade / mandi / dump entry without a tag is refused when the item has tagged purchases."""
+    if request.method != 'POST':
+        return None
+    ep = request.path.rstrip('/')
+    if ep != '/insert_purchase' and ep not in _TAG_REQUIRED_ENDPOINTS:
+        return None
+    row = request.get_json(silent=True)
+    if not isinstance(row, dict) or not str(row.get('item') or '').strip():
+        return None
+    if str(row.get('item_tag') or '').strip():
+        row['item_tag'] = str(row['item_tag']).strip()
+        return None
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        if ep == '/insert_purchase':
+            day = _to_iso_date(row.get('ctrl_date')) or _to_iso_date(row.get('date')) or _ist_now().strftime('%Y-%m-%d')
+            row['item_tag'] = _next_purchase_tag(cur, row.get('vendor'), row.get('item'), day)
+            return None
+        if not _item_has_tags(cur, row.get('item')):
+            return None  # item never bought with a tag (e.g. a new / other item)
+    finally:
+        conn.close()
+    msg = (f"{_TAG_REQUIRED_ENDPOINTS[ep]}: choose the item tag for {row.get('item')} - "
+           "the tag (lot) the material was taken from is required.")
+    return jsonify({'success': False, 'error': msg, 'message': msg, 'tag_required': True}), 400
+
+
+@app.route('/purchase_tags', methods=['GET'])
+def purchase_tags():
+    """?item_name=&vendor=&po_number= -> purchase entries' tags of the item (newest first):
+    [{tag, po_number, vendor, ctrl_date, qty_accept, unit}] - for Vendor Rejection."""
+    item = request.args.get('item_name') or ''
+    vendor = str(request.args.get('vendor') or '').strip().lower()
+    po = str(request.args.get('po_number') or '').strip()
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        keys = _item_tag_keys(cur, item)
+        if not keys:
+            return jsonify([])
+        ph = ','.join('?' * len(keys))
+        cur.execute(f"SELECT item_tag, po_number, vendor, COALESCE(NULLIF(ctrl_date, ''), date), qty_accept, unit_accept, qty_receive "
+                    f"FROM purchases WHERE norm_item(item) IN ({ph}) AND item_tag IS NOT NULL AND TRIM(item_tag) <> '' "
+                    f"ORDER BY COALESCE(NULLIF(ctrl_date, ''), date) DESC, id DESC LIMIT 300", keys)
+        out, seen = [], set()
+        for t, p, v, d, qa, ua, qr in cur.fetchall():
+            t = str(t).strip()
+            if t.lower() in seen:
+                continue
+            if vendor and str(v or '').strip().lower() != vendor:
+                continue
+            if po and str(p or '').strip() != po:
+                continue
+            seen.add(t.lower())
+            out.append({'tag': t, 'po_number': p, 'vendor': v, 'ctrl_date': str(d or '')[:10],
+                        'qty_accept': qa if qa not in (None, '') else qr, 'unit': ua})
+            if len(out) >= 60:
+                break
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
 def _ip_unit_key(unit):
     return _norm_unit(unit) or 'unit'
 
@@ -14545,6 +15904,9 @@ _setup_client_unit_weights()
 _setup_packaging_stock()
 _setup_po_status()
 _setup_tag_profit()
+_setup_receivables()
+_setup_rcv_statements()
+_setup_entry_tags()
 _setup_report_automation()
 
 

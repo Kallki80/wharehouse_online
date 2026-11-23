@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'dart:convert';
 
 import 'api_config.dart';
+import 'utils/item_tags.dart';
 
 class VendorRejectionPage extends StatefulWidget {
   const VendorRejectionPage({super.key});
@@ -44,6 +45,42 @@ class _VendorRejectionPageState extends State<VendorRejectionPage> {
   // --- "Other" फील्ड को दिखाने के लिए फ्लैग्स ---
   bool _showOtherItemField = false;
   bool _showOtherVendorField = false;
+
+  // tag of the purchase entry the rejected material came from (gives the PO number)
+  List<Map<String, dynamic>> _tagOptions = [];
+  String? _selectedTag;
+  bool _loadingTags = false;
+
+  Future<void> _loadTags() async {
+    final item = _selectedItem;
+    if (item == null || item == 'Other') {
+      setState(() {
+        _tagOptions = [];
+        _selectedTag = null;
+      });
+      return;
+    }
+    setState(() => _loadingTags = true);
+    final rows = await loadPurchaseTags(item, vendor: _selectedVendor);
+    if (!mounted || _selectedItem != item) return;
+    setState(() {
+      _loadingTags = false;
+      _tagOptions = rows;
+      if (!_tagOptions.any((r) => r['tag'] == _selectedTag)) _selectedTag = null;
+    });
+    if (_selectedTag == null && _tagOptions.length == 1) _onTagPicked('${_tagOptions.first['tag']}');
+  }
+
+  void _onTagPicked(String? tag) {
+    setState(() {
+      _selectedTag = tag;
+      final row = _tagOptions.firstWhere((r) => r['tag'] == tag, orElse: () => <String, dynamic>{});
+      if (row.isEmpty) return;
+      _poNumberController.text = '${row['po_number'] ?? ''}';
+      final v = '${row['vendor'] ?? ''}';
+      if (_selectedVendor == null && _vendorList.contains(v)) _selectedVendor = v;
+    });
+  }
 
   @override
   void initState() {
@@ -202,6 +239,7 @@ class _VendorRejectionPageState extends State<VendorRejectionPage> {
       'item': finalItem,
       'vendor': finalVendor,
       'po_number': _poNumberController.text,
+      'item_tag': _selectedTag,
       'quantity_sent': _evaluateExpression(_quantityController.text),
       'unit': selectedUnit,
       'pcs': pcs,
@@ -240,6 +278,8 @@ class _VendorRejectionPageState extends State<VendorRejectionPage> {
       _selectedVendor = null;
       _showOtherItemField = false;
       _showOtherVendorField = false;
+      _tagOptions = [];
+      _selectedTag = null;
     });
 
     _loadDropdownData();
@@ -291,6 +331,7 @@ class _VendorRejectionPageState extends State<VendorRejectionPage> {
                             _selectedItem = value;
                             _showOtherItemField = value == 'Other';
                           });
+                          _loadTags();
                         },
                         otherController: _otherItemController,
                         showOtherField: _showOtherItemField,
@@ -306,9 +347,24 @@ class _VendorRejectionPageState extends State<VendorRejectionPage> {
                             _selectedVendor = value;
                             _showOtherVendorField = value == 'Other';
                           });
+                          _loadTags();
                         },
                         otherController: _otherVendorController,
                         showOtherField: _showOtherVendorField,
+                      ),
+                      const SizedBox(height: 18),
+                      TagPickerField(
+                        keySeed: 'vr-$_selectedItem-$_selectedVendor',
+                        tags: [for (final r in _tagOptions) '${r['tag']}'],
+                        value: _selectedTag,
+                        itemChosen: _selectedItem != null && _selectedItem != 'Other',
+                        loading: _loadingTags,
+                        color: Colors.purple.shade300,
+                        describe: (t) {
+                          final r = _tagOptions.firstWhere((x) => x['tag'] == t, orElse: () => <String, dynamic>{});
+                          return r.isEmpty ? t : '$t · PO ${r['po_number'] ?? '-'} · ${r['vendor'] ?? ''} · ${r['ctrl_date'] ?? ''}';
+                        },
+                        onChanged: _onTagPicked,
                       ),
                       const SizedBox(height: 18),
                       _buildTextFormField(
@@ -385,6 +441,7 @@ class _VendorRejectionPageState extends State<VendorRejectionPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         DropdownButtonFormField<String>(
+          key: ValueKey('$label|$selectedValue|${items.length}|$_isLoadingDropdowns'),
           initialValue: selectedValue,
           hint: Text('Select $label', style: const TextStyle(fontSize: 13)),
           isExpanded: true,

@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'api_config.dart';
 import 'utils/piece_weight_prompt.dart';
 import 'utils/units.dart';
+import 'utils/item_tags.dart';
 
 // API Helper Functions
 Future<List<Map<String, dynamic>>> getAllPurchases() async {
@@ -79,7 +80,7 @@ Future<void> insertBGradeSale(Map<String, dynamic> data) async {
     body: json.encode(data),
   );
   if (response.statusCode != 200) {
-    throw Exception('Failed to insert b-grade sale');
+    throw Exception(serverMessage(response, 'Failed to insert b-grade sale'));
   }
 }
 
@@ -104,6 +105,10 @@ class BGradeSaleItem {
   final TextEditingController poNumberController = TextEditingController();
   String selectedUnit = 'Kg';
   double itemTotal = 0.0;
+  bool loadingTags = false;
+  bool tagsNotInStock = false;
+  Map<String, String> poOfTag = {};
+  final GlobalKey cardKey = GlobalKey();
   void dispose() {
     qtyController.dispose();
     rateController.dispose();
@@ -141,6 +146,7 @@ class _Page3State extends State<Page3> {
   List<Map<String, dynamic>> _allPurchaseData = [];
   final List<String> _units = ["Kg", "g", "pcs", "L", "ml"];
   bool _isLoading = true;
+  bool _shownOnce = false;
   double _grandTotal = 0.0;
   // Payment fields
   String _paymentStatus = 'Unpaid';
@@ -226,12 +232,34 @@ class _Page3State extends State<Page3> {
     }
   }
 
-  void _addNewItem() {
+  void _addNewItem({bool scroll = false}) {
     final newItem = BGradeSaleItem();
     newItem.qtyController.addListener(_calculateTotals);
     newItem.rateController.addListener(_calculateTotals);
     setState(() {
       _saleItems.add(newItem);
+    });
+    if (scroll) scrollIntoViewLater(newItem.cardKey);
+  }
+
+  /// Tags of the item that can be in stock (+ PO of each tag) from the server.
+  Future<void> _loadTags(BGradeSaleItem item) async {
+    final name = item.selectedItem;
+    if (name == null || name.isEmpty || item.isOtherItem) return;
+    setState(() => item.loadingTags = true);
+    final t = await loadItemTags(name, date: _selectedDate);
+    if (!mounted || item.selectedItem != name) return;
+    setState(() {
+      item.loadingTags = false;
+      if (t.tags.isNotEmpty || item.availableTags.isEmpty) {
+        item.availableTags = t.tags;
+        item.tagsNotInStock = t.notInStock;
+      }
+      item.poOfTag = t.poOfTag;
+      if (item.selectedTag != null && !item.availableTags.contains(item.selectedTag)) item.selectedTag = null;
+      if (item.selectedTag == null && item.availableTags.length == 1) item.selectedTag = item.availableTags.first;
+      final tag = item.selectedTag;
+      if (tag != null && item.poNumberController.text.isEmpty) item.poNumberController.text = t.poOfTag[tag] ?? '';
     });
   }
 
@@ -336,6 +364,7 @@ class _Page3State extends State<Page3> {
         _onTagChanged(item, item.availableTags.first);
       }
     });
+    Future.microtask(() => _loadTags(item));
   }
 
   void _onTagChanged(BGradeSaleItem item, String? tag) {
@@ -354,6 +383,8 @@ class _Page3State extends State<Page3> {
             );
         if (match.isNotEmpty) {
           item.poNumberController.text = match['po_number']?.toString() ?? '';
+        } else {
+          item.poNumberController.text = item.poOfTag[tag] ?? '';
         }
       }
     });
@@ -490,8 +521,21 @@ class _Page3State extends State<Page3> {
     }
     // entries only in pieces (no kg): average weight per piece is mandatory
     if (!await ensurePieceWeights(context, batch, _selectedDate!)) return;
-    for (final dataToSave in batch) {
-      await insertBGradeSale(dataToSave);
+    var saved = 0;
+    try {
+      for (final dataToSave in batch) {
+        await insertBGradeSale(dataToSave);
+        saved++;
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Saved $saved/${batch.length}. Not saved: ${'$e'.replaceFirst('Exception: ', '')}'),
+          backgroundColor: Colors.red,
+          duration: const Duration(seconds: 6),
+        ));
+      }
+      return;
     }
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -526,6 +570,7 @@ class _Page3State extends State<Page3> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLoading) _shownOnce = true; // after the first load the form stays on screen (and where it was scrolled)
     return Scaffold(
       backgroundColor: Colors.grey.shade50,
       appBar: AppBar(
@@ -542,7 +587,7 @@ class _Page3State extends State<Page3> {
         ),
         elevation: 4,
       ),
-      body: _isLoading
+      body: _isLoading && !_shownOnce
           ? const Center(child: CircularProgressIndicator())
           : SingleChildScrollView(
               padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 16.0),
@@ -575,7 +620,7 @@ class _Page3State extends State<Page3> {
                             TextButton.icon(
                               icon: const Icon(Icons.add_circle_outline, color: Colors.teal, size: 20),
                               label: const Text("Add More Items", style: TextStyle(color: Colors.teal, fontWeight: FontWeight.bold, fontSize: 13)),
-                              onPressed: _addNewItem,
+                              onPressed: () => _addNewItem(scroll: true),
                             ),
                             const SizedBox(height: 24),
                             _buildSummarySection(),
@@ -686,6 +731,7 @@ class _Page3State extends State<Page3> {
   Widget _buildItemEntry(int index) {
     final item = _saleItems[index];
     return Container(
+      key: item.cardKey,
       margin: const EdgeInsets.symmetric(vertical: 8),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -747,30 +793,15 @@ class _Page3State extends State<Page3> {
           //   const SizedBox(height: 18),
           // ],
           if (!item.isOtherItem)
-            DropdownButtonFormField<String>(
-              decoration: InputDecoration(
-                labelText: "Select Item Tag",
-                labelStyle: const TextStyle(fontSize: 13),
-                prefixIcon: Icon(Icons.tag, color: Colors.orange.shade300, size: 20),
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                filled: true,
-                fillColor: Colors.grey.shade50,
-              ),
-              style: const TextStyle(fontSize: 13, color: Colors.black),
-              isExpanded: true,
-              initialValue: item.selectedTag,
-              items: item.availableTags
-                  .map((t) => DropdownMenuItem(
-                        value: t,
-                        child: Text(
-                          t,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13),
-                        ),
-                      ))
-                  .toList(),
+            TagPickerField(
+              keySeed: '${identityHashCode(item)}',
+              tags: item.availableTags,
+              value: item.selectedTag,
+              itemChosen: item.selectedItem != null,
+              loading: item.loadingTags,
+              notInStock: item.tagsNotInStock,
+              color: Colors.orange.shade300,
               onChanged: (val) => _onTagChanged(item, val),
-              validator: (val) => val == null ? "Select tag" : null,
             ),
           const SizedBox(height: 18),
           TextFormField(

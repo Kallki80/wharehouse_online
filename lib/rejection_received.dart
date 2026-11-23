@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 
 import 'api_config.dart';
+import 'utils/item_tags.dart';
 
 bool _isBlank(String? s) => s == null || s.trim().isEmpty;
 
@@ -20,6 +21,10 @@ class RejectionItem {
   final TextEditingController reasonController = TextEditingController();
   
   List<String> availableItems = [];
+  // tag + SO pairs this item was dispatched with to the client (from the sales entries of the sale date)
+  List<Map<String, String>> sentLots = [];
+  String? selectedLot; // "tag||so"
+  final GlobalKey cardKey = GlobalKey();
 
   void dispose() {
     itemTagController.dispose();
@@ -60,6 +65,7 @@ class _RejectionReceivedPageState extends State<RejectionReceived> {
   
   final List<String> units = ["Kg", "g", "pcs", "L", "ml"];
   bool _isLoading = true;
+  bool _shownOnce = false;
   String? _apiError; // Error state
 
   Future<List<Map<String, dynamic>>>? _latestRejections;
@@ -315,11 +321,16 @@ Future<void> _onSaleDateChanged(DateTime? date) async {
           item.selectedItem = null;
           item.itemTagController.clear();
           item.soNumberController.clear();
+          item.sentLots = [];
+          item.selectedLot = null;
         }
       }
       
       developer.log('Updated ${_dateClients.length} clients, ${clientItems.length} items for UI');
     });
+    for (final it in rejectionItems) {
+      if (it.selectedItem != null) _onItemChanged(it, it.selectedItem);
+    }
   }
 
   // void _onItemChanged(RejectionItem item, String? itemName) {
@@ -340,24 +351,39 @@ Future<void> _onSaleDateChanged(DateTime? date) async {
   void _onItemChanged(RejectionItem item, String? itemName) {
     setState(() {
       item.selectedItem = itemName;
+      item.sentLots = [];
+      item.selectedLot = null;
+      item.itemTagController.clear();
+      item.soNumberController.clear();
     });
 
     if (itemName == null) return;
 
-    final sale = _allSales.firstWhere(
-      (s) =>
-          s['clint']?.toString() == _selectedClient &&
-          s['item']?.toString() == itemName,
-      orElse: () => <String, dynamic>{},
-    );
+    // every tag / SO the item was sent with to this client on the sale date
+    final lots = <String, Map<String, String>>{};
+    for (final s in _allSales) {
+      if (s['clint']?.toString() != _selectedClient || s['item']?.toString() != itemName) continue;
+      final tag = (s['item_tag']?.toString() ?? '').trim();
+      final so = (s['po_number']?.toString() ?? '').trim();
+      final key = '$tag||$so';
+      final q = double.tryParse('${s['quantity'] ?? ''}') ?? 0;
+      final prev = lots[key];
+      final total = (double.tryParse(prev?['qty'] ?? '') ?? 0) + q;
+      lots[key] = {'tag': tag, 'so': so, 'qty': total.toStringAsFixed(2), 'unit': '${s['unit'] ?? ''}'};
+    }
 
     setState(() {
-      item.itemTagController.text =
-          sale['item_tag']?.toString() ?? '';
-
-      item.soNumberController.text =
-          sale['po_number']?.toString() ?? '';
+      item.sentLots = lots.values.toList();
+      if (item.sentLots.length == 1) _pickLot(item, '${item.sentLots.first['tag']}||${item.sentLots.first['so']}');
     });
+  }
+
+  /// Rejection of material sent with a particular tag (and SO).
+  void _pickLot(RejectionItem item, String? key) {
+    item.selectedLot = key;
+    final lot = item.sentLots.firstWhere((l) => '${l['tag']}||${l['so']}' == key, orElse: () => <String, String>{});
+    item.itemTagController.text = lot['tag'] ?? '';
+    item.soNumberController.text = lot['so'] ?? '';
   }
 
   @override
@@ -393,6 +419,7 @@ Future<void> _onSaleDateChanged(DateTime? date) async {
     developer.log('New item availableItems: ${clientItems.length}');
     
     setState(() => rejectionItems.add(newItem));
+    if (rejectionItems.length > 1) scrollIntoViewLater(newItem.cardKey);
   }
 
   void _removeItem(int index) {
@@ -509,6 +536,7 @@ Future<void> _onSaleDateChanged(DateTime? date) async {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLoading) _shownOnce = true; // after the first load the form stays on screen (and where it was scrolled)
     final theme = Theme.of(context);
     
     return Scaffold(
@@ -526,7 +554,7 @@ Future<void> _onSaleDateChanged(DateTime? date) async {
         ),
         elevation: 4,
       ),
-  body: _isLoading
+  body: _isLoading && !_shownOnce
           ? const Center(child: CircularProgressIndicator(color: Colors.red))
           : RefreshIndicator(
               onRefresh: _loadInitialData,
@@ -806,6 +834,7 @@ Future<void> _onSaleDateChanged(DateTime? date) async {
   Widget _buildItemEntry(int index, ThemeData theme) {
     final item = rejectionItems[index];
     return Container(
+      key: item.cardKey,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: Colors.white,
@@ -847,7 +876,23 @@ Future<void> _onSaleDateChanged(DateTime? date) async {
           
           Row(
             children: [
-              Expanded(child: _buildExpressionField(item.itemTagController, 'Item Tag', Icons.tag, isOptional: true)),
+              Expanded(
+                child: item.sentLots.isNotEmpty
+                    ? TagPickerField(
+                        keySeed: '${identityHashCode(item)}',
+                        tags: [for (final l in item.sentLots) '${l['tag']}||${l['so']}'],
+                        value: item.selectedLot,
+                        itemChosen: item.selectedItem != null,
+                        color: Colors.red,
+                        describe: (k) {
+                          final l = item.sentLots.firstWhere((x) => '${x['tag']}||${x['so']}' == k, orElse: () => <String, String>{});
+                          final tag = (l['tag'] ?? '').isEmpty ? '(no tag)' : l['tag'];
+                          return '$tag · SO ${l['so'] ?? '-'} · sent ${l['qty'] ?? ''} ${l['unit'] ?? ''}';
+                        },
+                        onChanged: (k) => setState(() => _pickLot(item, k)),
+                      )
+                    : _buildExpressionField(item.itemTagController, 'Item Tag', Icons.tag, isOptional: true),
+              ),
               const SizedBox(width: 12),
               Expanded(child: TextFormField(
                 controller: item.soNumberController,

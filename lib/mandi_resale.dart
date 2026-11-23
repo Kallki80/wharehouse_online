@@ -6,6 +6,7 @@ import 'dart:convert';
 
 import 'api_config.dart';
 import 'utils/piece_weight_prompt.dart';
+import 'utils/item_tags.dart';
 
 class MandiResaleItem {
   String? selectedItem;
@@ -16,6 +17,10 @@ class MandiResaleItem {
   final TextEditingController rateController = TextEditingController(); // optional, can be filled later
   bool isOtherItem = false;
   final TextEditingController otherItemController = TextEditingController();
+  List<String> availableTags = [];
+  bool loadingTags = false;
+  bool tagsNotInStock = false;
+  final GlobalKey cardKey = GlobalKey();
 
   void dispose() {
     qtyController.dispose();
@@ -42,6 +47,7 @@ class _MandiResaleState extends State<MandiResale> {
   List<String> _items = [];
   final List<String> units = ["Kg", "g", "pcs", "L", "ml"];
   bool _isLoading = true;
+  bool _shownOnce = false;
   Future<List<Map<String, dynamic>>>? _latestMandiResales;
 
   @override
@@ -89,10 +95,12 @@ class _MandiResaleState extends State<MandiResale> {
     super.dispose();
   }
 
-  void _addNewItem() {
+  void _addNewItem({bool scroll = false}) {
+    final it = MandiResaleItem();
     setState(() {
-      resaleItems.add(MandiResaleItem());
+      resaleItems.add(it);
     });
+    if (scroll) scrollIntoViewLater(it.cardKey);
   }
 
   void _removeItem(int index) {
@@ -174,7 +182,8 @@ class _MandiResaleState extends State<MandiResale> {
         return;
       }
       for (final dataToSave in batch) {
-        await http.post(Uri.parse('$apiBaseUrl/insert_mandi_resale'), body: json.encode(dataToSave), headers: {'Content-Type': 'application/json'});
+        final r = await http.post(Uri.parse('$apiBaseUrl/insert_mandi_resale'), body: json.encode(dataToSave), headers: {'Content-Type': 'application/json'});
+        if (r.statusCode != 200) throw Exception(serverMessage(r, 'Could not save ${dataToSave['item']}'));
       }
 
       if (mounted) {
@@ -204,6 +213,7 @@ class _MandiResaleState extends State<MandiResale> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isLoading) _shownOnce = true; // after the first load the form stays on screen (and where it was scrolled)
     return Scaffold(
       backgroundColor: Colors.blueGrey.shade50,
       appBar: AppBar(
@@ -211,7 +221,7 @@ class _MandiResaleState extends State<MandiResale> {
         backgroundColor: Colors.blueGrey.shade700,
         elevation: 4,
       ),
-      body: _isLoading
+      body: _isLoading && !_shownOnce
           ? const Center(child: CircularProgressIndicator())
           : SingleChildScrollView(
               padding: const EdgeInsets.all(16.0),
@@ -303,7 +313,7 @@ class _MandiResaleState extends State<MandiResale> {
                                   fontSize: 13,
                                 ),
                               ),
-                              onPressed: _addNewItem,
+                              onPressed: () => _addNewItem(scroll: true),
                             ),
                             // const SizedBox(height: 12),
                             // TextButton.icon(
@@ -313,7 +323,7 @@ class _MandiResaleState extends State<MandiResale> {
                             // ),
                             const SizedBox(height: 30),
                             ElevatedButton(
-                              onPressed: _submitForm,
+                              onPressed: _isLoading ? null : _submitForm,
                               style: ElevatedButton.styleFrom(
                                 padding: const EdgeInsets.symmetric(vertical: 16),
                                 backgroundColor: Colors.blueGrey.shade800,
@@ -343,6 +353,7 @@ class _MandiResaleState extends State<MandiResale> {
     final resaleItem = resaleItems[index];
 
     return Padding(
+      key: resaleItem.cardKey,
       padding: const EdgeInsets.symmetric(vertical: 8.0),
       child: Column(
         children: [
@@ -361,18 +372,19 @@ class _MandiResaleState extends State<MandiResale> {
                         resaleItem.isOtherItem = (val == 'Other');
                       });
                       if (val != 'Other') {
-                        try {
-                          final response = await http.get(Uri.parse('$apiBaseUrl/get_purchased_tags_for_item?item_name=$val'));
-                          if (response.statusCode == 200 && mounted && resaleItems.contains(resaleItem)) {
-                            List<String> tags = List<String>.from(json.decode(response.body));
-                            if (tags.isNotEmpty) {
-                              setState(() => resaleItem.tagController.text = tags.first);
-                            } else {
-                              setState(() => resaleItem.tagController.clear());
-                            }
-                          }
-                        } catch (e) {
-                          debugPrint("Error fetching tags: $e");
+                        setState(() {
+                          resaleItem.loadingTags = true;
+                          resaleItem.tagController.clear();
+                          resaleItem.availableTags = [];
+                        });
+                        final t = await loadItemTags(val, date: _selectedDate);
+                        if (mounted && resaleItems.contains(resaleItem) && resaleItem.selectedItem == val) {
+                          setState(() {
+                            resaleItem.loadingTags = false;
+                            resaleItem.availableTags = t.tags;
+                            resaleItem.tagsNotInStock = t.notInStock;
+                            if (t.tags.length == 1) resaleItem.tagController.text = t.tags.first;
+                          });
                         }
                       }
                     }
@@ -392,11 +404,15 @@ class _MandiResaleState extends State<MandiResale> {
           //     ),
           //   ),
           const SizedBox(height: 18),
-          TextFormField(
-            controller: resaleItem.tagController,
-            style: const TextStyle(fontSize: 13),
-            decoration: InputDecoration(labelText: 'Item Tag', labelStyle: const TextStyle(fontSize: 13), prefixIcon: const Icon(Icons.tag, size: 20), border: OutlineInputBorder(borderRadius: BorderRadius.circular(12))),
-            validator: (val) => (val == null || val.isEmpty) ? "Item Tag is required" : null,
+          TagPickerField(
+            keySeed: '${identityHashCode(resaleItem)}',
+            tags: resaleItem.availableTags,
+            value: resaleItem.tagController.text.isEmpty ? null : resaleItem.tagController.text,
+            itemChosen: resaleItem.selectedItem != null && !resaleItem.isOtherItem,
+            loading: resaleItem.loadingTags,
+            notInStock: resaleItem.tagsNotInStock,
+            color: Colors.blueGrey,
+            onChanged: (v) => setState(() => resaleItem.tagController.text = v ?? ''),
           ),
           const SizedBox(height: 18),
           Row(
