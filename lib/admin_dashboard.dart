@@ -16,6 +16,8 @@ import 'admin_login.dart';
 import 'admin/passwords_tab.dart';
 import 'admin/item_spellings_page.dart';
 import 'admin/merge_items_page.dart';
+import 'admin/merge_names_page.dart';
+import 'admin/packaging_inventory_page.dart';
 import 'admin/email_reports_page.dart';
 import 'admin/gpm_analysis_page.dart';
 import 'admin/item_settings_page.dart';
@@ -1505,6 +1507,16 @@ class _AdminDashboardState extends State<AdminDashboard> {
             ),
 
             ListTile(
+              leading: Icon(Icons.inventory_2_outlined, color: Colors.indigo.shade400),
+              title: const Text('Packaging Material Inventory'),
+              subtitle: const Text('Opening, received, closing, consumption - control date wise', style: TextStyle(fontSize: 11)),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(context, MaterialPageRoute(builder: (context) => const PackagingInventoryPage()));
+              },
+            ),
+
+            ListTile(
               leading: Icon(Icons.sell_outlined, color: Colors.indigo.shade400),
               title: const Text('Tag Profitability'),
               subtitle: const Text('Profit kept per lot (item tag) and per vendor', style: TextStyle(fontSize: 11)),
@@ -1612,6 +1624,19 @@ class _AdminDashboardState extends State<AdminDashboard> {
                 Navigator.push(
                   context,
                   MaterialPageRoute(builder: (context) => const MergeItemsPage()),
+                ).then((_) => _loadData());
+              },
+            ),
+
+            ListTile(
+              leading: Icon(Icons.call_merge, color: Colors.indigo.shade400),
+              title: const Text('Merge Names'),
+              subtitle: const Text('Same client / vendor / driver under two names', style: TextStyle(fontSize: 11)),
+              onTap: () {
+                Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (context) => const MergeNamesPage()),
                 ).then((_) => _loadData());
               },
             ),

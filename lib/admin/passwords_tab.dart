@@ -17,6 +17,7 @@ class _PasswordsTabState extends State<PasswordsTab> {
   final _passwordController = TextEditingController();
   String? _selectedGroup;
   final _formKey = GlobalKey<FormState>();
+  bool _forgot = false; // old password forgotten: reset with the Admin password
 
   @override
   void initState() {
@@ -73,8 +74,50 @@ class _PasswordsTabState extends State<PasswordsTab> {
     }
   }
 
+  Future<void> _resetWithAdmin() async {
+    try {
+      final response = await http.post(
+        Uri.parse('${ApiConfig.baseUrl}/reset_group_password'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode({
+          'group_name': _selectedGroup,
+          'new_password': _passwordController.text,
+          'admin_key': _oldPasswordController.text,
+        }),
+      );
+      if (!mounted) return;
+      String msg = 'Reset failed: HTTP ${response.statusCode}';
+      bool ok = false;
+      try {
+        final b = json.decode(response.body) as Map;
+        ok = response.statusCode == 200 && b['success'] == true;
+        msg = '${b['message'] ?? b['error'] ?? msg}';
+      } catch (_) {
+        if (response.statusCode == 404) msg = 'The server is older - install the new server file first';
+      }
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg), backgroundColor: ok ? Colors.green : Colors.red));
+      if (ok) {
+        _oldPasswordController.clear();
+        _passwordController.clear();
+        setState(() {
+          _selectedGroup = null;
+          _forgot = false;
+        });
+        _formKey.currentState?.reset();
+        _loadGroups();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red));
+    }
+  }
+
   Future<void> _updatePassword() async {
     if (!_formKey.currentState!.validate()) return;
+    if (_forgot) {
+      await _resetWithAdmin();
+      return;
+    }
 
     try {
       debugPrint('🔑 Updating password for group: $_selectedGroup');
@@ -171,15 +214,32 @@ class _PasswordsTabState extends State<PasswordsTab> {
                       validator: (value) => value == null ? 'Select a group' : null,
                     ),
                     const SizedBox(height: 12),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      value: _forgot,
+                      onChanged: (v) => setState(() => _forgot = v ?? false),
+                      title: const Text('Forgot the old password? Reset it with the Admin password'),
+                    ),
                     TextFormField(
+                      key: ValueKey('oldpw-$_forgot'),
                       controller: _oldPasswordController,
                       obscureText: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Old Password (try: 1008)',
-                        border: OutlineInputBorder(),
+                      decoration: InputDecoration(
+                        labelText: _forgot ? 'Admin password' : 'Old Password (try: 1008)',
+                        border: const OutlineInputBorder(),
                       ),
-                      validator: (value) => value == null || value.isEmpty ? 'Enter old password' : null,
+                      validator: (value) => value == null || value.isEmpty ? (_forgot ? 'Enter the Admin password' : 'Enter old password') : null,
                     ),
+                    if (_forgot)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          'The old password is not needed. Forgot the Admin password itself? It is reset on the server '
+                          'computer: in the server folder run  python reset_admin_password.py',
+                          style: TextStyle(fontSize: 11, color: Colors.grey.shade700),
+                        ),
+                      ),
 
                     const SizedBox(height: 12),
                     TextFormField(
@@ -197,7 +257,7 @@ class _PasswordsTabState extends State<PasswordsTab> {
                       child: ElevatedButton(
                         onPressed: _updatePassword,
                         style: ElevatedButton.styleFrom(backgroundColor: Colors.indigo),
-                        child: const Text('Update Password', style: TextStyle(color: Colors.white)),
+                        child: Text(_forgot ? 'Reset Password' : 'Update Password', style: const TextStyle(color: Colors.white)),
                       ),
                     ),
                   ],

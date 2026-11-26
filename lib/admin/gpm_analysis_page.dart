@@ -10,6 +10,7 @@ import 'package:intl/intl.dart';
 import '../api_config.dart';
 import '../utils/file_saver.dart';
 import '../utils/report_upload.dart';
+import 'gpm_packaging_cost_page.dart';
 import 'gpm_questions_page.dart';
 import 'gpm_saved_values_page.dart';
 import 'gpm_stock_rates_page.dart';
@@ -219,6 +220,12 @@ class _GpmAnalysisPageState extends State<GpmAnalysisPage> with SingleTickerProv
       if (!mounted) return;
       final ratesOk = await GpmStockRatesPage.confirm(context, {..._query, 'mode': _mode});
       if (ratesOk != true) return; // cancelled
+      // packaging cost per kg / piece of each item (saved values filled in) - item-wise GPM only
+      if (_mode == 'standard') {
+        if (!mounted) return;
+        final pkOk = await GpmPackagingCostPage.confirm(context, _query);
+        if (pkOk != true) return; // cancelled
+      }
       final res = await http.get(Uri.parse('$baseUrl/gpm/analyze').replace(queryParameters: _queryWithSource));
       if (res.statusCode != 200) throw Exception(_errorText(res));
       final data = Map<String, dynamic>.from(jsonDecode(res.body) as Map);
@@ -646,6 +653,65 @@ class _GpmAnalysisPageState extends State<GpmAnalysisPage> with SingleTickerProv
     );
   }
 
+  /// FMD per kg of each tag (PO) and the packaging cost of one item.
+  void _showItemCosts(Map<String, dynamic> i) {
+    final lines = ((i['fmd_lines'] as List?) ?? []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.7,
+          child: ListView(padding: const EdgeInsets.all(16), children: [
+            Text('${i['item']}', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 6),
+            Text('GP ${_money(i['gross_profit'])} − FMD ${_money(i['fmd_cost'])} = ${_money(i['gp_after_fmd'])} '
+                '− packaging ${_money(i['packaging_cost'])} = ${_money(i['gp_after_fmd_packaging'])}',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            Text(
+                i['packaging_cost_per_unit'] == null
+                    ? 'Packaging cost per ${i['packaging_cost_unit']} not entered - taken as 0'
+                    : 'Packaging: ${i['packaging_cost_per_unit']} per ${i['packaging_cost_unit']} × ${_qty(i['sold_qty'])} '
+                        '${i['packaging_cost_unit']} in main Sales entries',
+                style: const TextStyle(fontSize: 12)),
+            const Divider(height: 22),
+            Text('FMD on kg going out: ${_qty(i['fmd_kg'])} kg', style: const TextStyle(fontWeight: FontWeight.w700)),
+            Text(
+                ((i['fmd_out_by_source'] as Map?) ?? {}).entries.map((e) => '${e.key} ${_qty(e.value)}').join(' · '),
+                style: const TextStyle(fontSize: 11)),
+            const Text(
+                'Each tag: kg out (sales, B grade, mandi, dump, vendor return) × FMD per kg of its PO '
+                '(all FMD entries of the PO ÷ kg of all its purchase entries, accepted kg else received). '
+                'Check stock loss and entries without a tag: × weighted average FMD per kg of the tags.',
+                style: TextStyle(fontSize: 11, color: Colors.grey)),
+            if (lines.isEmpty) const Padding(padding: EdgeInsets.only(top: 8), child: Text('Nothing went out in the period.')),
+            for (final l in lines)
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                    l['kind'] == 'check_stock'
+                        ? 'Check stock loss'
+                        : l['kind'] == 'no_tag'
+                            ? 'Without tag'
+                            : '${l['tag']} · PO ${l['po_number'] ?? '-'}',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                subtitle: Text(
+                    '${((l['by_source'] as Map?) ?? {}).entries.map((e) => '${e.key} ${_qty(e.value)}').join(' · ')} kg'
+                    '${l['fmd_per_kg'] == null ? ' · no FMD rate' : ' × ${l['fmd_per_kg']} /kg'}'
+                    '${l['kind'] == 'tag' && l['po_kg'] != null ? ' (FMD ${_money(l['po_fmd_total'])} ÷ ${_qty(l['po_kg'])} kg)' : ''}'
+                    '${l['kind'] == 'tag' && (l['fmd_per_kg'] == 0 || l['fmd_per_kg'] == 0.0) ? ' - no FMD for this PO' : ''}'
+                    '${l['kind'] != 'tag' ? ' (weighted average)' : ''}',
+                    style: const TextStyle(fontSize: 11)),
+                trailing: Text(_money(l['fmd_cost']), style: const TextStyle(fontWeight: FontWeight.w700)),
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+
   Widget _itemsCard() {
     final items = List<Map<String, dynamic>>.from((_result!['items'] as List).map((e) => Map<String, dynamic>.from(e as Map)));
     const h = TextStyle(fontWeight: FontWeight.bold, fontSize: 12);
@@ -656,7 +722,10 @@ class _GpmAnalysisPageState extends State<GpmAnalysisPage> with SingleTickerProv
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         ListTile(
           title: Text('Item-wise GPM (${items.length} items with stock update)', style: const TextStyle(fontWeight: FontWeight.w700)),
-          subtitle: const Text('GP = Closing value + Sales − Purchases − Opening value (opening less vendor returns)'),
+          subtitle: const Text('GP = Closing value + Sales − Purchases − Opening value (opening less vendor returns). '
+              'After FMD: − kg going out × FMD per kg of each tag\'s PO (check stock loss at the average). '
+              'After packaging: − packaging cost per kg / pc × qty in main Sales entries. '
+              'Tap an item for the FMD details.'),
         ),
         if (items.isEmpty)
           const Padding(padding: EdgeInsets.all(16), child: Text('No stock update entries in this period.'))
@@ -665,6 +734,7 @@ class _GpmAnalysisPageState extends State<GpmAnalysisPage> with SingleTickerProv
             scrollDirection: Axis.horizontal,
             child: DataTable(
               columnSpacing: 18,
+              showCheckboxColumn: false,
               headingRowColor: WidgetStateProperty.all(Colors.indigo.shade50),
               columns: const [
                 DataColumn(label: Text('Item', style: h)),
@@ -681,11 +751,21 @@ class _GpmAnalysisPageState extends State<GpmAnalysisPage> with SingleTickerProv
                 DataColumn(label: Text('Sales', style: h), numeric: true),
                 DataColumn(label: Text('Gross profit', style: h), numeric: true),
                 DataColumn(label: Text('GP %', style: h), numeric: true),
+                DataColumn(label: Text('FMD cost', style: h), numeric: true),
+                DataColumn(label: Text('FMD /kg', style: h), numeric: true),
+                DataColumn(label: Text('GP after FMD', style: h), numeric: true),
+                DataColumn(label: Text('GP % after FMD', style: h), numeric: true),
+                DataColumn(label: Text('Packaging cost', style: h), numeric: true),
+                DataColumn(label: Text('GP after FMD + packaging', style: h), numeric: true),
+                DataColumn(label: Text('GP % after FMD + pkg', style: h), numeric: true),
               ],
               rows: items.map((i) {
                 final gp = (i['gross_profit'] as num).toDouble();
                 final rateNote = i['wap_rate'] != null || i['closing_rate'] == null ? '' : ' @${i['closing_rate']}/${i['closing_rate_unit']}';
-                return DataRow(cells: [
+                final gpF = ((i['gp_after_fmd'] as num?) ?? gp).toDouble();
+                final gpFP = ((i['gp_after_fmd_packaging'] as num?) ?? gpF).toDouble();
+                String pct(dynamic v) => v == null ? '-' : '$v%';
+                return DataRow(onSelectChanged: (_) => _showItemCosts(i), cells: [
                   DataCell(Text(i['item'].toString(), style: c)),
                   DataCell(Text(i['stock_unit'].toString(), style: c)),
                   cell(i['opening_stock'], money: false),
@@ -700,6 +780,17 @@ class _GpmAnalysisPageState extends State<GpmAnalysisPage> with SingleTickerProv
                   cell(i['sales_amount']),
                   cell(gp, color: gp < 0 ? Colors.red.shade700 : Colors.green.shade800),
                   DataCell(Text(i['gp_percent'] == null ? '-' : '${i['gp_percent']}%', style: c)),
+                  cell(i['fmd_cost']),
+                  DataCell(Text(i['fmd_per_kg'] == null ? '-' : '${i['fmd_per_kg']}', style: c)),
+                  cell(gpF, color: gpF < 0 ? Colors.red.shade700 : Colors.green.shade800),
+                  DataCell(Text(pct(i['gp_after_fmd_percent']), style: c)),
+                  DataCell(Text(
+                      i['packaging_cost_per_unit'] == null
+                          ? '${_money(i['packaging_cost'])} (not entered)'
+                          : '${_money(i['packaging_cost'])} (${i['packaging_cost_per_unit']}/${i['packaging_cost_unit']} × ${_qty(i['sold_qty'])})',
+                      style: c)),
+                  cell(gpFP, color: gpFP < 0 ? Colors.red.shade700 : Colors.green.shade800),
+                  DataCell(Text(pct(i['gp_after_fmd_packaging_percent']), style: c)),
                 ]);
               }).toList(),
             ),

@@ -4261,6 +4261,194 @@ def merge_items():
 
 
 
+# ---------------- Merge two names of a list (clients, vendors, drivers ...) ----------------
+# kind -> list table, list column, label, [(table, column, label)] of entries that hold the name
+_MERGE_NAME_KINDS = {
+    'client': ('vendors', 'name', 'Client list', [
+        ('sales', 'clint', 'Sales'), ('sales_waitlist', 'clint', 'Sales waitlist'),
+        ('generated_sos', 'client_name', 'SOs'), ('lmd_data', 'client_name', 'LMD entries'),
+        ('rejection_received', 'client_name', 'Rejection received'),
+        ('gate_entries', 'party_name', 'Gate entries'), ('gate_tracker', 'party_name', 'Gate tracker'),
+        ('rcv_party_map', 'client_name', 'Receivables party matches'),
+        ('rcv_payer_map', 'client_name', 'Receivables bank matches'),
+        ('rcv_stmt_lines', 'client_name', 'Receivables statement lines'),
+        ('rcv_stmt_uploads', 'client_name', 'Receivables statement files'),
+    ]),
+    'bgrade_client': ('b_grade_clients', 'name', 'B grade client list', [
+        ('b_grade_sales', 'clint', 'B grade sales'),
+    ]),
+    'vendor': ('purchase_vendors', 'name', 'Purchase vendor list', [
+        ('purchases', 'vendor', 'Purchase entries'), ('generated_pos', 'vendor_name', 'PO lines'),
+        ('fmd_data', 'vendor_name', 'FMD entries'), ('vendor_rejections', 'vendor', 'Vendor rejections'),
+        ('rate_change_log', 'vendor', 'Rate change log'),
+        ('gate_entries', 'party_name', 'Gate entries'), ('gate_tracker', 'party_name', 'Gate tracker'),
+    ]),
+    'packaging_vendor': ('packaging_vendors', 'name', 'Packaging vendor list', [
+        ('packaging_materials', 'vendor', 'Packaging stock entries'), ('generated_pos', 'vendor_name', 'PO lines'),
+    ]),
+    'driver': ('drivers_registry', 'name', 'Driver list', [
+        ('lmd_data', 'driver_name', 'LMD entries'), ('fmd_data', 'driver_name', 'FMD entries'),
+        ('gate_entries', 'driver_name', 'Gate entries'), ('gate_tracker', 'driver_name', 'Gate tracker'),
+    ]),
+    'product_manager': ('product_managers', 'name', 'Product manager list', [
+        ('generated_pos', 'product_manager', 'PO lines'),
+    ]),
+}
+
+
+def _merge_name_where(col, from_name, to_name):
+    """Rows written as from_name, ignoring capitals and spaces at the ends. When the two names differ only in
+    capitals ('RAMESH' / 'Ramesh'), every such spelling other than the kept one exactly."""
+    f, t = from_name.strip(), to_name.strip()
+    if f.lower() == t.lower():
+        return f'LOWER(TRIM({col})) = ? AND {col} <> ?', (f.lower(), t)
+    return f'LOWER(TRIM({col})) = ?', (f.lower(),)
+
+
+def _merge_name_list(cur, kind):
+    table, col = _MERGE_NAME_KINDS[kind][0], _MERGE_NAME_KINDS[kind][1]
+    names = set()
+    if _table_exists(cur, table):
+        q = f"SELECT {col} FROM {table} WHERE {col} IS NOT NULL AND TRIM({col}) <> ''"
+        if kind == 'driver':
+            q += ' AND COALESCE(active, 1) = 1'
+        cur.execute(q)
+        names |= {str(r[0]).strip() for r in cur.fetchall()}
+    if kind == 'driver':  # drivers that only appear in past LMD / FMD entries
+        for t in ('lmd_data', 'fmd_data'):
+            if _table_exists(cur, t):
+                cur.execute(f"SELECT DISTINCT TRIM(driver_name) FROM {t} WHERE driver_name IS NOT NULL AND TRIM(driver_name) <> ''")
+                names |= {str(r[0]).strip() for r in cur.fetchall()}
+    return sorted(names, key=str.lower)
+
+
+@app.route('/merge_names/list', methods=['GET'])
+def merge_names_list():
+    kind = request.args.get('kind') or ''
+    if kind not in _MERGE_NAME_KINDS:
+        return jsonify({'success': False, 'message': 'Unknown list'}), 400
+    conn = get_db()
+    try:
+        return jsonify({'success': True, 'kind': kind, 'label': _MERGE_NAME_KINDS[kind][2],
+                        'names': _merge_name_list(conn.cursor(), kind),
+                        'kinds': [{'kind': k, 'label': v[2]} for k, v in _MERGE_NAME_KINDS.items()]})
+    finally:
+        conn.close()
+
+
+@app.route('/merge_names', methods=['POST'])
+def merge_names():
+    """Merge a duplicate name of a list into the name to keep.
+    JSON: {"kind": "client"|"bgrade_client"|"vendor"|"packaging_vendor"|"driver"|"product_manager",
+           "from_name": "...", "to_name": "...", "admin_key": "...", "preview": false}
+    Every entry written with from_name is renamed to to_name (nothing is deleted); details of the list row
+    (location, km, vehicle, phone) move over where to_name has none; from_name is removed from the list."""
+    d = request.get_json(silent=True) or {}
+    kind = d.get('kind') or ''
+    f, t = str(d.get('from_name') or '').strip(), str(d.get('to_name') or '').strip()
+    preview = d.get('preview') in (True, 'true', 1, '1')
+    if kind not in _MERGE_NAME_KINDS:
+        return jsonify({'success': False, 'message': 'Unknown list'}), 400
+    if not preview and not _check_admin_key(d.get('admin_key')):
+        return jsonify({'success': False, 'message': 'Invalid admin password'}), 403
+    if not f or not t:
+        return jsonify({'success': False, 'message': 'Choose both names'}), 400
+    if f == t:
+        return jsonify({'success': False, 'message': 'These are the same name'}), 400
+    list_table, list_col, list_label, cols = _MERGE_NAME_KINDS[kind]
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        known = _merge_name_list(cur, kind)
+        for n, what in ((f, 'remove'), (t, 'keep')):
+            if n not in known:
+                return jsonify({'success': False, 'message': f"'{n}' is not in the {list_label.lower()}"}), 400
+        counts, details = {}, []
+        for table, col, label in cols:
+            if not _table_exists(cur, table):
+                continue
+            w, v = _merge_name_where(col, f, t)
+            cur.execute(f'SELECT COUNT(*) FROM {table} WHERE {w}', v)
+            n = cur.fetchone()[0]
+            if n:
+                counts[(table, col)] = n
+                details.append({'table': table, 'label': label, 'rows': n})
+        warnings = []
+        if kind == 'client' and _table_exists(cur, 'rcv_balances'):
+            cur.execute('SELECT client_name, COUNT(*) FROM rcv_balances WHERE client_name IN (?, ?) GROUP BY client_name', (f, t))
+            has = dict(cur.fetchall())
+            if has.get(f):
+                details.append({'table': 'rcv_balances', 'label': 'Receivables saved outstanding', 'rows': has[f]})
+            if has.get(f) and has.get(t):
+                warnings.append(f"Both names have saved outstanding in Receivables. On the same date the amounts are added; "
+                                f"check Receivables › History afterwards and recalculate from the starting outstanding if needed.")
+        if kind == 'driver':
+            warnings.append('Past entries keep their vehicle numbers.')
+        if preview:
+            return jsonify({'success': True, 'preview': True, 'kind': kind, 'from_name': f, 'to_name': t,
+                            'total_rows': sum(x['rows'] for x in details), 'details': details, 'warnings': warnings})
+
+        renamed = {}
+        for (table, col), _n in counts.items():
+            w, v = _merge_name_where(col, f, t)
+            cur.execute(f'UPDATE {table} SET {col} = ? WHERE {w}', (t, *v))
+            label = next(l for tb, c, l in cols if tb == table and c == col)
+            renamed[label] = renamed.get(label, 0) + cur.rowcount
+        if kind == 'client':
+            # Receivables tables keyed by client: keep the kept name's own rows, add the rest
+            if _table_exists(cur, 'rcv_clients'):
+                cur.execute('SELECT active FROM rcv_clients WHERE name = ?', (f,))
+                r = cur.fetchone()
+                if r:
+                    cur.execute('INSERT INTO rcv_clients (name, added_at, active) VALUES (?,?,?) '
+                                'ON CONFLICT(name) DO UPDATE SET active = MAX(active, excluded.active)',
+                                (t, _ist_now().isoformat(timespec='seconds'), r[0]))
+                    cur.execute('DELETE FROM rcv_clients WHERE name = ?', (f,))
+            for table in ('rcv_stmt_links', 'rcv_stmt_mappings'):
+                if _table_exists(cur, table):
+                    cur.execute(f'UPDATE OR IGNORE {table} SET client_name = ? WHERE client_name = ?', (t, f))
+                    cur.execute(f'DELETE FROM {table} WHERE client_name = ?', (f,))
+            if _table_exists(cur, 'rcv_balances'):
+                cur.execute('SELECT as_of, outstanding, billed, paid, deducted FROM rcv_balances WHERE client_name = ?', (f,))
+                n = 0
+                for as_of, out, billed, paid, ded in cur.fetchall():
+                    cur.execute('SELECT 1 FROM rcv_balances WHERE client_name = ? AND as_of = ?', (t, as_of))
+                    if cur.fetchone():
+                        cur.execute('UPDATE rcv_balances SET outstanding = COALESCE(outstanding, 0) + ?, billed = COALESCE(billed, 0) + ?, '
+                                    'paid = COALESCE(paid, 0) + ?, deducted = COALESCE(deducted, 0) + ? WHERE client_name = ? AND as_of = ?',
+                                    (out or 0, billed or 0, paid or 0, ded or 0, t, as_of))
+                    else:
+                        cur.execute('UPDATE rcv_balances SET client_name = ? WHERE client_name = ? AND as_of = ?', (t, f, as_of))
+                    n += 1
+                cur.execute('DELETE FROM rcv_balances WHERE client_name = ?', (f,))
+                if n:
+                    renamed['Receivables saved outstanding'] = n
+        # the list row: copy details the kept name does not have, then remove the duplicate
+        removed = 0
+        if _table_exists(cur, list_table):
+            info = cur.execute(f'PRAGMA table_info({list_table})').fetchall()
+            extra = [r[1] for r in info if r[1] not in ('id', list_col, 'active', 'updated_at')]
+            w, v = _merge_name_where(list_col, f, t)
+            src = cur.execute(f'SELECT {", ".join(extra) if extra else "1"} FROM {list_table} WHERE {w}', v).fetchone()
+            cur.execute(f'SELECT 1 FROM {list_table} WHERE {list_col} = ?', (t,))
+            if not cur.fetchone():  # e.g. a driver known only from entries: give it a list row
+                cur.execute(f'INSERT OR IGNORE INTO {list_table} ({list_col}) VALUES (?)', (t,))
+                if kind == 'driver':
+                    cur.execute('UPDATE drivers_registry SET active = 1, updated_at = ? WHERE name = ?',
+                                (_ist_now().isoformat(timespec='seconds'), t))
+            if src and extra:
+                for c, val in zip(extra, src):
+                    if val not in (None, ''):
+                        cur.execute(f"UPDATE {list_table} SET {c} = ? WHERE {list_col} = ? AND ({c} IS NULL OR {c} = '')", (val, t))
+            cur.execute(f'DELETE FROM {list_table} WHERE {w} AND {list_col} <> ?', (*v, t))
+            removed = cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True, 'kind': kind, 'from_name': f, 'to_name': t, 'renamed_rows': renamed,
+                    'removed_from_list': removed, 'message': f"'{f}' merged into '{t}'"})
+
+
 @app.route('/insert_purchase', methods=['POST'])
 def insert_purchase():
     row = request.json
@@ -5204,6 +5392,30 @@ def update_group_password():
     conn.close()
     return jsonify({'success': True})
 
+@app.route('/reset_group_password', methods=['POST'])
+def reset_group_password():
+    """Forgotten section password: set a new one with the Admin password (old one not needed).
+    JSON {"group_name", "new_password", "admin_key"}. A forgotten Admin password itself is reset on the
+    server computer with reset_admin_password.py."""
+    data = request.get_json(silent=True) or {}
+    group = str(data.get('group_name') or '').strip()
+    new = str(data.get('new_password') or '').strip()
+    if not group or not new:
+        return jsonify({'success': False, 'error': 'Choose the group and enter the new password'}), 400
+    if not _check_admin_key(data.get('admin_key')):
+        return jsonify({'success': False, 'error': 'Admin password is not correct'}), 403
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute('UPDATE section_groups SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE group_name = ?', (new, group))
+        if cur.rowcount == 0:
+            return jsonify({'success': False, 'error': f"No password group '{group}'"}), 404
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({'success': True, 'message': f"Password of '{group}' reset"})
+
+
 # NEW: Get All Groups (Admin Dashboard)
 @app.route('/get_all_groups', methods=['GET'])
 def get_all_groups():
@@ -6130,6 +6342,14 @@ def _report_range_xlsx(start, end):
                        [r for r in rows if r['date'] == d], shade_days=False)
     if not rows:
         ws.append([f'No reports for {start} to {end}. Reports are made automatically once the next day\'s stock update is entered.'])
+    try:  # packaging material: opening / received / closing / consumption by control date
+        conn_p = _report_conn()
+        try:
+            _packaging_inventory_sheets(wb, _packaging_inventory(conn_p.cursor(), start, end))
+        finally:
+            conn_p.close()
+    except Exception as e:
+        print('packaging sheets in admin report:', e)
     buf = _io.BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -7792,6 +8012,229 @@ def packaging_stock_delete(eid):
         conn.close()
 
 
+# ---------- Packaging material inventory (Admin): opening / received / closing / consumption by control date ----------
+def _pk_conv(qty, from_unit, to_unit):
+    """Quantity in another unit: kg <-> g, same count unit; a blank unit is taken as the stock unit. None if not convertible."""
+    if not str(from_unit or '').strip() or _norm_unit(from_unit) == _norm_unit(to_unit):
+        return qty
+    f1, k1 = _unit_family(from_unit)
+    f2, k2 = _unit_family(to_unit)
+    if f1 == f2 == 'weight':
+        return qty * k1 / k2
+    if f1 == f2 == 'count' and k1 == k2:
+        return qty
+    return None
+
+
+def _packaging_inventory(cur, start, end, item_filter=None):
+    """Rows per control date and packaging item. Stock entered on a date is that date's opening
+    (= closing of the day before), as for the fruit stock in GPM:
+      opening     = Packaging Stock entered on the date
+      received    = Packaging Material Entry (accepted qty) with that control date
+      closing     = Packaging Stock entered on the next date
+      consumption = opening + received - closing
+    Values at the PO rate of the item (as in GPM)."""
+    canon, aliases = _load_item_catalog(cur)
+    nxt = _shift_date(end, 1)
+    stock = {}  # (item, date) -> {'qty': {unit: q}, 'entries': [...]}
+    cur.execute('SELECT id, item, qty, unit, date, time FROM packaging_stock WHERE date >= ? AND date <= ? ORDER BY date, id',
+                (start, nxt))
+    for eid, item, q, u, d, tm in cur.fetchall():
+        n = _resolve_item(item, canon, aliases) or str(item or '').strip()
+        s = stock.setdefault((n, d), {'units': {}, 'entries': []})
+        u = u or 'Pcs'
+        s['units'][u] = s['units'].get(u, 0.0) + _num(q)
+        s['entries'].append({'id': eid, 'qty': _num(q), 'unit': u, 'time': tm})
+    recv = {}
+    cur.execute("SELECT item, qty_accept, qty_receive, unit_accept, unit_receive, COALESCE(NULLIF(ctrl_date, ''), date), vendor, po_number "
+                "FROM packaging_materials WHERE COALESCE(NULLIF(ctrl_date, ''), date) >= ? AND COALESCE(NULLIF(ctrl_date, ''), date) <= ?",
+                (start, end))
+    for item, qa, qr, ua, ur, d, v, po in cur.fetchall():
+        d = _to_iso_date(d) or d
+        n = _resolve_item(item, canon, aliases) or str(item or '').strip()
+        q = _num(qa) if qa not in (None, '') else _num(qr)
+        recv.setdefault((n, d), []).append({'qty': q, 'unit': (ua or ur or ''), 'vendor': v, 'po': po})
+    items = sorted({k[0] for k in stock} | {k[0] for k in recv}, key=str.lower)
+    if item_filter:
+        items = [i for i in items if _norm_item(i) == _norm_item(item_filter)]
+    rate_cache = {}
+
+    def rate_of(n, day, unit):
+        k = (n, day, unit)
+        if k not in rate_cache:
+            rate_cache[k] = _packaging_rate(cur, n, sorted(_keys_for_item(n, aliases)), day, unit)
+        return rate_cache[k]
+
+    rows, summary = [], []
+    for n in items:
+        # the unit the item's stock is counted in: the one used most in its stock entries
+        cnt = {}
+        for (i, _d), s in stock.items():
+            if i == n:
+                for u, q in s['units'].items():
+                    cnt[u] = cnt.get(u, 0) + 1
+        unit = max(cnt, key=cnt.get) if cnt else next((r['unit'] for (i, _d), rs in recv.items() if i == n for r in rs if r['unit']), 'Pcs')
+
+        def qty_on(day):
+            s = stock.get((n, day))
+            if not s:
+                return None, [], []
+            total, bad, ok = 0.0, [], False
+            for u, q in s['units'].items():
+                c = _pk_conv(q, u, unit)
+                if c is None:
+                    bad.append(f'{q:g} {u}')
+                else:
+                    total += c
+                    ok = True
+            return (total if ok else None), s['entries'], bad
+        item_rows = []
+        for day in _date_range(start, end):
+            op, op_entries, op_bad = qty_on(day)
+            cl, cl_entries, cl_bad = qty_on(_shift_date(day, 1))
+            rec, rec_bad, rec_list = 0.0, [], recv.get((n, day), [])
+            for r in rec_list:
+                c = _pk_conv(r['qty'], r['unit'], unit)
+                if c is None:
+                    rec_bad.append(f"{r['qty']:g} {r['unit']}")
+                else:
+                    rec += c
+            if op is None and cl is None and not rec_list:
+                continue
+            cons = round(op + rec - cl, 3) if (op is not None and cl is not None) else None
+            rate, rate_from = rate_of(n, day, unit)
+            notes = []
+            if op is None:
+                notes.append('no stock entered on this date (opening)')
+            if cl is None:
+                notes.append('no stock entered on the next date (closing)')
+            if op_bad or cl_bad or rec_bad:
+                notes.append(f'not in {unit}, left out: ' + ', '.join(op_bad + cl_bad + rec_bad))
+            if cons is not None and cons < 0:
+                notes.append('closing is more than opening + received - check the stock or a missing entry')
+            if rate is None:
+                notes.append('no PO / entry rate - value 0')
+
+            def val(q):
+                return round(q * rate, 2) if (q is not None and rate is not None) else None
+            row = {'date': day, 'item': n, 'unit': unit,
+                   'opening': None if op is None else round(op, 3), 'received': round(rec, 3),
+                   'closing': None if cl is None else round(cl, 3), 'consumption': cons,
+                   'rate': rate, 'rate_from': rate_from,
+                   'opening_value': val(op), 'received_value': val(rec), 'closing_value': val(cl), 'consumption_value': val(cons),
+                   'opening_entries': op_entries, 'closing_entries': cl_entries, 'closing_date': _shift_date(day, 1),
+                   'receipts': rec_list, 'note': '; '.join(notes)}
+            item_rows.append(row)
+        rows += item_rows
+        if item_rows:
+            first = next((r for r in item_rows if r['opening'] is not None), None)
+            last = next((r for r in reversed(item_rows) if r['closing'] is not None), None)
+            summary.append({
+                'item': n, 'unit': unit,
+                'opening': first['opening'] if first else None, 'opening_date': first['date'] if first else None,
+                'received': round(sum(r['received'] for r in item_rows), 3),
+                'closing': last['closing'] if last else None, 'closing_date': last['closing_date'] if last else None,
+                'consumption': round(sum(r['consumption'] for r in item_rows if r['consumption'] is not None), 3),
+                'consumption_value': round(sum(r['consumption_value'] or 0 for r in item_rows), 2),
+                'days_missing': sum(1 for r in item_rows if r['consumption'] is None)})
+    rows.sort(key=lambda r: (r['date'], r['item'].lower()))
+    totals = {k: round(sum(r[k] or 0 for r in rows), 2) for k in ('received_value', 'consumption_value')}
+    return {'start': start, 'end': end, 'rows': rows, 'summary': summary, 'totals': totals}
+
+
+@app.route('/packaging_inventory', methods=['GET'])
+def packaging_inventory():
+    """?start=&end=&item= -> packaging stock by control date: opening, received, closing, consumption."""
+    end = _to_iso_date(request.args.get('end')) or _ist_now().strftime('%Y-%m-%d')
+    start = _to_iso_date(request.args.get('start')) or _shift_date(end, -6)
+    if start > end:
+        start, end = end, start
+    conn = _report_conn()
+    try:
+        return jsonify({'success': True, **_packaging_inventory(conn.cursor(), start, end, request.args.get('item'))})
+    finally:
+        conn.close()
+
+
+@app.route('/packaging_stock/update', methods=['POST'])
+def packaging_stock_update():
+    """{"id", "qty", "unit"?, "admin_key"} - correct a packaging stock entry (Admin)."""
+    b = request.get_json(silent=True) or {}
+    if not _check_admin_key(b.get('admin_key')):
+        return jsonify({'success': False, 'message': 'Invalid admin password'}), 403
+    if b.get('qty') in (None, '') or _num(b.get('qty')) < 0:
+        return jsonify({'success': False, 'message': 'Enter the quantity'}), 400
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute('SELECT unit FROM packaging_stock WHERE id = ?', (b.get('id'),))
+        r = cur.fetchone()
+        if not r:
+            return jsonify({'success': False, 'message': 'Entry not found'}), 404
+        cur.execute("UPDATE packaging_stock SET qty = ?, unit = ?, note = COALESCE(note, '') || ? WHERE id = ?",
+                    (_num(b['qty']), (b.get('unit') or r[0] or 'Pcs'),
+                     f" [edited in Admin {_ist_now().strftime('%d-%m-%Y %H:%M')}]", b.get('id')))
+        conn.commit()
+        return jsonify({'success': True, 'message': 'Stock entry updated'})
+    finally:
+        conn.close()
+
+
+def _packaging_inventory_sheets(wb, inv, first=False):
+    """Adds 'Packaging inventory' (date-wise) and 'Packaging summary' sheets to a workbook."""
+    from openpyxl.styles import Font, PatternFill
+    ws = wb.active if first else wb.create_sheet('Packaging inventory')
+    ws.title = 'Packaging inventory'
+    hdr = ['Control date', 'Item', 'Unit', 'Opening', 'Received', 'Closing', 'Consumption (opening + received - closing)',
+           'Rate', 'Opening value', 'Received value', 'Closing value', 'Consumption value', 'Rate from', 'Note']
+    ws.append(hdr)
+    for r in inv['rows']:
+        ws.append([datetime.strptime(r['date'], '%Y-%m-%d').strftime('%d-%m-%Y'), r['item'], r['unit'], r['opening'], r['received'],
+                   r['closing'], r['consumption'], r['rate'], r['opening_value'], r['received_value'], r['closing_value'],
+                   r['consumption_value'], r['rate_from'], r['note']])
+    if not inv['rows']:
+        ws.append([f"No packaging stock or packaging entries for {inv['start']} to {inv['end']}"])
+    ws2 = wb.create_sheet('Packaging summary')
+    ws2.append(['Item', 'Unit', 'Opening', 'Opening date', 'Received', 'Closing', 'Closing date', 'Consumption',
+                'Consumption value', 'Days without opening / closing'])
+    for s in inv['summary']:
+        ws2.append([s['item'], s['unit'], s['opening'], s['opening_date'], s['received'], s['closing'], s['closing_date'],
+                    s['consumption'], s['consumption_value'], s['days_missing']])
+    ws2.append([])
+    ws2.append(['Total', '', '', '', '', '', '', '', inv['totals']['consumption_value']])
+    for sh in (ws, ws2):
+        for c in sh[1]:
+            c.font = Font(bold=True, color='FFFFFF')
+            c.fill = PatternFill('solid', fgColor='6D4C41')
+        for col in sh.columns:
+            width = max(len(str(c.value)) if c.value is not None else 0 for c in col)
+            sh.column_dimensions[col[0].column_letter].width = min(max(9, width + 2), 45)
+        sh.freeze_panes = 'C2'
+
+
+@app.route('/packaging_inventory/export', methods=['GET'])
+def packaging_inventory_export():
+    import io as _io
+    from openpyxl import Workbook
+    from flask import send_file
+    end = _to_iso_date(request.args.get('end')) or _ist_now().strftime('%Y-%m-%d')
+    start = _to_iso_date(request.args.get('start')) or _shift_date(end, -6)
+    if start > end:
+        start, end = end, start
+    conn = _report_conn()
+    try:
+        inv = _packaging_inventory(conn.cursor(), start, end, request.args.get('item'))
+    finally:
+        conn.close()
+    wb = Workbook()
+    _packaging_inventory_sheets(wb, inv, first=True)
+    buf = _io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True, download_name=f'Packaging_Inventory_{start}_to_{end}.xlsx',
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
 # ---------- GPM: opening / closing stock value by grade ----------
 # A grade + ungraded  x weighted average purchase rate
 # B grade (and C)     x last B grade rate (B grade sale; rate entered in GPM / B grade analysis)
@@ -8144,11 +8587,11 @@ def _gpm_compute(start, end, purchase_source='app', mode='standard'):
         cur.execute(
             "SELECT id, item, vendor, po_number, qty_receive, unit_receive, qty_accept, unit_accept, "
             "low_grade_qty, low_grade_rate, rate, ctrl_date, date, underweight_qty, underweight_rate, "
-            "overweight_qty, overweight_rate, extra_expense, pcs_receive, pcs_accept, rate_overridden FROM purchases "
+            "overweight_qty, overweight_rate, extra_expense, pcs_receive, pcs_accept, rate_overridden, item_tag FROM purchases "
             "WHERE COALESCE(NULLIF(ctrl_date, ''), date) BETWEEN ? AND ?", (start, end))
         cols = ['id', 'item', 'vendor', 'po_number', 'qty_receive', 'unit_receive', 'qty_accept', 'unit_accept',
                 'low_grade_qty', 'low_grade_rate', 'rate', 'ctrl_date', 'date', 'underweight_qty', 'underweight_rate',
-                'overweight_qty', 'overweight_rate', 'extra_expense', 'pcs_receive', 'pcs_accept', 'rate_overridden']
+                'overweight_qty', 'overweight_rate', 'extra_expense', 'pcs_receive', 'pcs_accept', 'rate_overridden', 'item_tag']
         purchases, packaging = [], []
         for r in cur.fetchall():
             row = dict(zip(cols, r))
@@ -8160,7 +8603,8 @@ def _gpm_compute(start, end, purchase_source='app', mode='standard'):
                      'qty_received': _num(row['qty_receive']), 'unit_received': row['unit_receive'],
                      'qty_accepted': _num(row['qty_accept']), 'low_grade_qty': _num(row['low_grade_qty']),
                      'rate': c['rate'], 'po_unit': c['po_unit'], 'qty_costed': round(c['qty'] or 0, 3),
-                     'basis': c['basis'], 'amount': c['amount'], 'issues': c['issues']}
+                     'basis': c['basis'], 'amount': c['amount'], 'issues': c['issues'],
+                     'item_tag': row.get('item_tag'), '_raw': row}
             (packaging if 'packaging_in_purchase_entry' in c['issues'] else purchases).append(entry)
         cur.execute(
             "SELECT id, item, vendor, po_number, qty_receive, unit_receive, qty_accept, unit_accept, rate, ctrl_date, date, "
@@ -8281,6 +8725,10 @@ def _gpm_compute(start, end, purchase_source='app', mode='standard'):
                          '(match it in Product Matching > Purchase)', p['amount'],
                          f"{p['product_id'] or ''} {p['product_name'] or ''}".strip())
 
+        # ----- FMD per kg of each PO (item tag -> PO -> FMD entries) and packaging cost per kg / piece -----
+        fmd_po = _fmd_per_kg(cur, [e['po_number'] for e in purchases], settings) if mode == 'standard' else {}
+        pk_costs = _gpm_packaging_costs(cur) if mode == 'standard' else {}
+
         # ----- item-wise -----
         items_out = []
         for item in stock_items:
@@ -8345,6 +8793,34 @@ def _gpm_compute(start, end, purchase_source='app', mode='standard'):
             if s_amt == 0:
                 flag('no_sales_for_item', 'warning', 'Item has stock but no matched sales in the period', None, item)
             gp = c_val + s_amt - p_amt - o_val
+            # FMD: kg out (sales, B grade, mandi, dump, vendor return) x FMD per kg of each tag's PO,
+            # check stock loss and entries without a known tag x weighted average FMD per kg of those tags
+            if mode == 'standard':
+                fo = _gpm_fmd_out(cur, item, keys, start, end, is_pcs, settings)
+            else:
+                fo = {'cost': 0.0, 'kg': 0.0, 'avg_per_kg': None, 'lines': [], 'out_by_source': {}, 'no_rate_kg': 0.0,
+                      'check_stock_loss_kg': 0.0}
+            fmd_cost, fmd_kg, fmd_lines = fo['cost'], fo['kg'], fo['lines']
+            if mode == 'standard':
+                for l in fmd_lines:
+                    if l['kind'] == 'tag' and not l['fmd_per_kg']:
+                        flag('fmd_not_found_for_po', 'info', 'No FMD entry for the PO of a tag that went out - FMD 0 for it '
+                             '(vendor delivered, or FMD not entered)', None, f"{item} | tag {l['tag']} | PO {l['po_number']}")
+                if fo['no_rate_kg'] > 0:
+                    flag('fmd_entries_without_tag', 'info', 'Entries going out without a tag (or a tag not found in purchase entries) - '
+                         'weighted average FMD per kg used', None, f"{item}: {fo['no_rate_kg']} kg")
+                if fmd_kg > 0 and fo['avg_per_kg'] is None:
+                    flag('fmd_no_rate', 'warning', 'No tagged entry with an FMD rate - check stock loss / untagged kg have no FMD cost',
+                         None, item)
+            gp_fmd = gp - fmd_cost
+            # packaging cost: saved cost per kg / piece x quantity dispatched in Sales entries of the period
+            pkc = pk_costs.get(_norm_item(item))
+            sold_qty = _sales_qty_item_unit(cur, item, keys, start, end, is_pcs, settings) if mode == 'standard' else 0.0
+            pk_cost = round((pkc['cost'] or 0) * sold_qty, 2) if pkc else 0.0
+            if mode == 'standard' and not pkc:
+                flag('packaging_cost_not_entered', 'warning', 'Packaging cost per kg / piece not entered for the item - taken as 0',
+                     None, item)
+            gp_fmd_pk = gp_fmd - pk_cost
             items_out.append({
                 'item': item, 'stock_unit': 'pcs' if is_pcs else 'kg',
                 'opening_stock': round(first['stock_today_pcs'] if is_pcs else first['stock_today'], 3),
@@ -8371,6 +8847,15 @@ def _gpm_compute(start, end, purchase_source='app', mode='standard'):
                 'gross_profit': round(gp, 2),
                 'gp_percent': round(gp / s_amt * 100, 2) if s_amt else None,
                 'avg_piece_weight_kg': avg_w if is_pcs else None,
+                'fmd_cost': round(fmd_cost, 2), 'fmd_kg': round(fmd_kg, 3),
+                'fmd_per_kg': round(fmd_cost / fmd_kg, 4) if fmd_kg > 0 else None, 'fmd_lines': fmd_lines,
+                'fmd_out_by_source': fo['out_by_source'], 'fmd_avg_tag_rate': fo['avg_per_kg'],
+                'gp_after_fmd': round(gp_fmd, 2),
+                'gp_after_fmd_percent': round(gp_fmd / s_amt * 100, 2) if s_amt else None,
+                'packaging_cost_per_unit': pkc['cost'] if pkc else None, 'packaging_cost_unit': 'pcs' if is_pcs else 'kg',
+                'sold_qty': sold_qty, 'packaging_cost': pk_cost,
+                'gp_after_fmd_packaging': round(gp_fmd_pk, 2),
+                'gp_after_fmd_packaging_percent': round(gp_fmd_pk / s_amt * 100, 2) if s_amt else None,
             })
 
         # ----- LMD / FMD -----
@@ -8469,6 +8954,8 @@ def _gpm_compute(start, end, purchase_source='app', mode='standard'):
             flag('purchase_report_differs', 'warning',
                  f'Uploaded Purchase Report total ({(pr_total or 0):,.2f}) differs from app purchases + packaging ({app_total:,.2f})')
         po_payments = _po_payment_check(cur, purchases + packaging, start, end, flag)
+        for e in purchases + packaging:
+            e.pop('_raw', None)
         worst_entries = [] if use_report else [e for e in purchases + packaging if e['basis'] == 'worst_case']
         sev_order = {'error': 0, 'warning': 1, 'info': 2}
         return {
@@ -8493,6 +8980,8 @@ def _gpm_compute(start, end, purchase_source='app', mode='standard'):
                 'purchase_report_unmatched': round(pr_unmatched, 2) if use_report else None,
                 'gross_profit': variants,
                 'gp_percent': {k: (round(v / sales_total * 100, 2) if sales_total else None) for k, v in variants.items()},
+                'items_fmd_cost': round(sum(i['fmd_cost'] for i in items_out), 2),
+                'items_packaging_cost': round(sum(i['packaging_cost'] for i in items_out), 2),
             },
             'items': sorted(items_out, key=lambda i: -i['gross_profit']),
             'purchases': purchases, 'packaging': packaging,
@@ -8577,6 +9066,256 @@ def _gpm_questions(start, end):
         order = {'price_missing': 0, 'price_choice': 1, 'kg_per_unit': 2, 'avg_weight': 3}
         out.sort(key=lambda q: (order[q['type']], q['item'].lower(), q.get('date') or ''))
         return out
+    finally:
+        conn.close()
+
+
+# ---------- GPM: FMD cost per kg (by item tag -> PO -> FMD entries) and packaging cost per kg / piece ----------
+def _setup_gpm_extra_costs():
+    conn = _report_conn()
+    try:
+        conn.execute('''CREATE TABLE IF NOT EXISTS gpm_packaging_costs (
+            item_key TEXT PRIMARY KEY, item_name TEXT, cost REAL, unit TEXT, updated_at TEXT)''')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _po_tokens(po):
+    """'11477' -> ['11477']; '11477, 11478' / '11477/11478' -> both."""
+    s = str(po or '').strip()
+    if not s:
+        return []
+    parts = [p.strip() for p in _re.split(r'[,;/&|]+', s) if p.strip()]
+    return parts or [s]
+
+
+def _entry_kg(cur, item, qa, ua, qr, ur, pa, pr, day, settings):
+    """Kg of a purchase entry: accepted when entered, else received (pieces x weight per piece)."""
+    use_acc = _num(qa) > 0 or _num(pa) > 0
+    q, u, p = (qa, ua, pa) if use_acc else (qr, ur, pr)
+    fam, f = _unit_family(u)
+    if _num(q) > 0 and fam == 'weight':
+        return _num(q) * f, ('accepted' if use_acc else 'received')
+    pcs = _num(q) if (_num(q) > 0 and (fam == 'count' or _is_pcs_unit(u))) else _num(p)
+    if pcs > 0:
+        w = _weight_on(cur, item, day, settings)
+        if w:
+            return pcs * w, ('accepted' if use_acc else 'received') + ' pcs x weight'
+        kpu = _kg_per_unit(cur, item, u) if u else None
+        if kpu:
+            return pcs * kpu, ('accepted' if use_acc else 'received') + f' {u} x kg per {u}'
+    return 0.0, 'no kg'
+
+
+def _fmd_per_kg(cur, po_numbers, settings):
+    """{po: {'fmd': amount, 'kg': kg of all purchase entries of the PO, 'per_kg', 'fmd_entries': n}}.
+    All FMD entries of the PO count (one PO can have several FMDs). An FMD written for more than one PO
+    is shared between them by their kg."""
+    want = {str(p).strip() for p in po_numbers if str(p or '').strip()}
+    if not want:
+        return {}
+    held = _pending_entry_ids(cur, 'fmd_data')
+    cur.execute('SELECT id, po_number, total_amount FROM fmd_data WHERE po_number IS NOT NULL AND TRIM(po_number) <> \'\'')
+    fmds = []
+    all_pos = set()
+    for fid, po, amt in cur.fetchall():
+        if fid in held:
+            continue
+        toks = _po_tokens(po)
+        if any(t in want for t in toks):
+            fmds.append((fid, toks, _num(amt)))
+            all_pos |= set(toks)
+    if not fmds:
+        return {}
+    kg = {p: 0.0 for p in all_pos}
+    ph = ','.join('?' * len(all_pos))
+    canon, aliases = _load_item_catalog(cur)
+    cur.execute(f"SELECT TRIM(po_number), item, qty_accept, unit_accept, qty_receive, unit_receive, pcs_accept, pcs_receive, "
+                f"COALESCE(NULLIF(ctrl_date, ''), date) FROM purchases WHERE TRIM(po_number) IN ({ph})", tuple(all_pos))
+    for po, item, qa, ua, qr, ur, pa, pr, d in cur.fetchall():
+        it = _resolve_item(item, canon, aliases) or item
+        k, _how = _entry_kg(cur, it, qa, ua, qr, ur, pa, pr, _to_iso_date(d) or d, settings)
+        kg[po] = kg.get(po, 0.0) + k
+    out = {}
+    for fid, toks, amt in fmds:
+        tot = sum(kg.get(t, 0.0) for t in toks)
+        for t in toks:
+            share = amt * (kg.get(t, 0.0) / tot) if tot > 0 else amt / len(toks)
+            o = out.setdefault(t, {'fmd': 0.0, 'kg': round(kg.get(t, 0.0), 3), 'fmd_entries': 0})
+            o['fmd'] += share
+            o['fmd_entries'] += 1
+    for t, o in out.items():
+        o['fmd'] = round(o['fmd'], 2)
+        o['per_kg'] = round(o['fmd'] / o['kg'], 4) if o['kg'] > 0 else None
+    return out
+
+
+_FMD_OUT_SOURCES = (
+    ('sales', 'Sales', 'quantity', 'unit', 'pcs', 'date'),
+    ('b_grade_sales', 'B grade', 'quantity', 'unit', 'pcs', 'date'),
+    ('mandi_resales', 'Mandi', 'quantity', 'unit', 'pcs', 'date'),
+    ('dump_sales', 'Dump', 'quantity', 'unit', 'pcs', 'date'),
+    ('vendor_rejections', 'Vendor return', 'quantity_sent', 'unit', 'pcs', "COALESCE(NULLIF(ctrl_date, ''), date)"),
+)
+
+
+def _gpm_fmd_out(cur, item, keys, start, end, is_pcs, settings):
+    """FMD cost of the kg that went out of the warehouse in the period:
+    Sales + B grade + Mandi + Dump + Vendor return, each entry x FMD per kg of its tag's PO,
+    + check stock loss (positive check stock, no tag) x weighted average FMD per kg of those tags."""
+    ph = ','.join('?' * len(keys))
+    outs = []  # (source, tag, kg, date)
+    wcache = {}
+    for table, label, qc, uc, pc, dc in _FMD_OUT_SOURCES:
+        if not _table_exists(cur, table):
+            continue
+        cols = {r[1] for r in cur.execute(f'PRAGMA table_info({table})').fetchall()}
+        tagc = 'item_tag' if 'item_tag' in cols else 'NULL'
+        cur.execute(f'SELECT {qc}, {uc}, {pc}, {tagc}, {dc} FROM {table} WHERE norm_item(item) IN ({ph}) AND {dc} BETWEEN ? AND ?',
+                    (*keys, start, end))
+        for q, u, p, tag, d in cur.fetchall():
+            kg, _how = _entry_kg(cur, item, q, u, None, None, p, None, _to_iso_date(d) or d, settings)
+            if kg > 0:
+                outs.append((label, str(tag or '').strip(), kg, d))
+    # tag -> PO of its purchase entry
+    tags = sorted({t for _l, t, _k, _d in outs if t})
+    tag_po = {}
+    if tags:
+        tph = ','.join('?' * len(tags))
+        cur.execute(f'SELECT LOWER(TRIM(item_tag)), TRIM(po_number) FROM purchases WHERE LOWER(TRIM(item_tag)) IN ({tph})',
+                    [t.lower() for t in tags])
+        for t, po in cur.fetchall():
+            if po:
+                tag_po.setdefault(t, po)
+    fmd_po = _fmd_per_kg(cur, set(tag_po.values()), settings)
+
+    def rate_of(tag):
+        po = tag_po.get(tag.lower()) if tag else None
+        if not po:
+            return None, None, None  # no tag / tag not found in purchase entries
+        infos = [fmd_po[t] for t in _po_tokens(po) if t in fmd_po and fmd_po[t].get('per_kg') is not None]
+        return po, (sum(i['per_kg'] for i in infos) if infos else 0.0), infos
+    by_tag = {}
+    untagged = {}
+    for label, tag, kg, d in outs:
+        po, rate, infos = rate_of(tag)
+        if rate is None:
+            untagged[label] = untagged.get(label, 0.0) + kg
+            continue
+        b = by_tag.setdefault(tag, {'tag': tag, 'po_number': po, 'fmd_per_kg': rate, 'kg': 0.0, 'by_source': {},
+                                    'po_fmd_total': round(sum(i['fmd'] for i in infos), 2) if infos else 0.0,
+                                    'po_kg': round(sum(i['kg'] for i in infos), 3) if infos else None})
+        b['kg'] += kg
+        b['by_source'][label] = round(b['by_source'].get(label, 0.0) + kg, 3)
+    tagged_kg = sum(b['kg'] for b in by_tag.values())
+    tagged_cost = sum(b['kg'] * b['fmd_per_kg'] for b in by_tag.values())
+    avg = (tagged_cost / tagged_kg) if tagged_kg > 0 else None
+    # check stock loss: positive check stock of each day (kg)
+    loss = 0.0
+    for day in _date_range(start, end):
+        cur.execute(f'SELECT check_stock FROM admin_report WHERE norm_item(item) IN ({ph}) AND date = ? LIMIT 1', (*keys, day))
+        r = cur.fetchone()
+        if r is None:
+            continue
+        g = _num(r[0])
+        if g > 0:
+            if is_pcs:
+                if day not in wcache:
+                    wcache[day] = _weight_on(cur, item, day, settings)
+                g = g * wcache[day] if wcache[day] else 0.0
+            loss += g
+    lines = []
+    for b in sorted(by_tag.values(), key=lambda x: -x['kg']):
+        b['kg'] = round(b['kg'], 3)
+        b['fmd_cost'] = round(b['kg'] * b['fmd_per_kg'], 2)
+        b['kind'] = 'tag'
+        lines.append(b)
+    no_rate_kg = sum(untagged.values())
+    extra_kg = loss + no_rate_kg
+    extra_cost = round(extra_kg * avg, 2) if avg is not None else 0.0
+    if loss > 0:
+        lines.append({'kind': 'check_stock', 'tag': None, 'po_number': None, 'kg': round(loss, 3), 'by_source': {'Check stock loss': round(loss, 3)},
+                      'fmd_per_kg': round(avg, 4) if avg is not None else None,
+                      'fmd_cost': round(loss * avg, 2) if avg is not None else 0.0})
+    if no_rate_kg > 0:
+        lines.append({'kind': 'no_tag', 'tag': None, 'po_number': None, 'kg': round(no_rate_kg, 3),
+                      'by_source': {k: round(v, 3) for k, v in untagged.items()},
+                      'fmd_per_kg': round(avg, 4) if avg is not None else None,
+                      'fmd_cost': round(no_rate_kg * avg, 2) if avg is not None else 0.0})
+    total_kg = tagged_kg + extra_kg
+    total = round(tagged_cost + extra_cost, 2)
+    out_by_source = {}
+    for label, _t, kg, _d in outs:
+        out_by_source[label] = round(out_by_source.get(label, 0.0) + kg, 3)
+    if loss > 0:
+        out_by_source['Check stock loss'] = round(loss, 3)
+    return {'cost': total, 'kg': round(total_kg, 3), 'avg_per_kg': round(avg, 4) if avg is not None else None,
+            'lines': lines, 'out_by_source': out_by_source, 'no_rate_kg': round(no_rate_kg, 3), 'check_stock_loss_kg': round(loss, 3)}
+
+
+def _gpm_packaging_costs(cur):
+    cur.execute('SELECT item_key, item_name, cost, unit, updated_at FROM gpm_packaging_costs')
+    return {k: {'item': n, 'cost': c, 'unit': u, 'updated_at': t} for k, n, c, u, t in cur.fetchall()}
+
+
+def _sales_qty_item_unit(cur, item, keys, start, end, is_pcs, settings):
+    """Quantity dispatched in Sales entries of the period, in the item's unit (kg, or pcs)."""
+    ph = ','.join('?' * len(keys))
+    cur.execute(f'SELECT quantity, unit, pcs, date FROM sales WHERE norm_item(item) IN ({ph}) AND date BETWEEN ? AND ?',
+                (*keys, start, end))
+    total = 0.0
+    wcache = {}
+    for q, u, p, d in cur.fetchall():
+        if d not in wcache:
+            wcache[d] = _weight_on(cur, item, d, settings)
+        total += _to_item_unit(q, u, p, is_pcs, wcache[d])
+    return round(total, 3)
+
+
+def _gpm_stock_items(cur, start, end):
+    canon, aliases = _load_item_catalog(cur)
+    settings = _item_settings_map(cur)
+    cur.execute('SELECT DISTINCT item FROM stock_updates WHERE date BETWEEN ? AND ?', (start, end))
+    items = sorted({n for (raw,) in cur.fetchall() for n in [_resolve_item(raw, canon, aliases)] if n}, key=str.lower)
+    return [i for i in items if not settings.get(_norm_item(i), {}).get('is_packaging')]
+
+
+@app.route('/gpm/packaging_costs', methods=['GET', 'POST'])
+def gpm_packaging_costs():
+    """GET ?start=&end= -> items of the GPM with the packaging cost per kg / piece saved for each (blank = not yet).
+    POST {"rows": [{"item", "cost"}]} -> saved for the item and used again until changed."""
+    conn = _report_conn()
+    try:
+        cur = conn.cursor()
+        if request.method == 'POST':
+            rows = (request.get_json(silent=True) or {}).get('rows') or []
+            now = _ist_now().isoformat(timespec='seconds')
+            canon, aliases = _load_item_catalog(cur)
+            n = 0
+            for r in rows:
+                item = _resolve_item(r.get('item'), canon, aliases) or str(r.get('item') or '').strip()
+                if not item or r.get('cost') in (None, ''):
+                    continue
+                c = _num(r.get('cost'))
+                if c < 0:
+                    continue
+                unit = 'pcs' if _is_pcs_item(item) else 'kg'
+                cur.execute('INSERT OR REPLACE INTO gpm_packaging_costs (item_key, item_name, cost, unit, updated_at) '
+                            'VALUES (?,?,?,?,?)', (_norm_item(item), item, c, unit, now))
+                n += 1
+            conn.commit()
+            return jsonify({'success': True, 'saved': n})
+        start, end, err = _gpm_dates_from_request()
+        if err:
+            return err
+        saved = _gpm_packaging_costs(cur)
+        out = []
+        for item in _gpm_stock_items(cur, start, end):
+            s = saved.get(_norm_item(item))
+            out.append({'item': item, 'unit': 'pcs' if _is_pcs_item(item) else 'kg',
+                        'cost': s['cost'] if s else None, 'updated_at': s['updated_at'] if s else None})
+        return jsonify({'success': True, 'items': out})
     finally:
         conn.close()
 
@@ -8748,7 +9487,9 @@ def _gpm_xlsx(start, end, purchase_source='app', mode='standard'):
            'Opening A+ungraded', 'Opening B+C', 'Opening dump (0)', 'Opening value',
            'Closing stock', 'Closing A+ungraded', 'Closing B+C', 'Closing dump (0)', 'Closing value',
            'Purchases (used)', 'Purchases - app', 'Purchases - Purchase Report',
-           'Worst-case purchases', 'Sales', 'Gross profit', 'GP %'],
+           'Worst-case purchases', 'Sales', 'Gross profit', 'GP %',
+           'Kg out (FMD)', 'FMD per kg (avg)', 'FMD cost', 'GP after FMD', 'GP % after FMD',
+           'Packaging cost per kg / pc', 'Qty in Sales entries', 'Packaging cost', 'GP after FMD + packaging', 'GP % after FMD + packaging'],
           [[i['item'], i['stock_unit'], i['opening_stock'], i['vendor_returns'], i['opening_stock_adjusted'],
             i.get('wap_rate') if i.get('wap_rate') is not None else i['opening_rate'],
             i.get('wap_unit') or i['opening_rate_unit'], i.get('wap_basis') or 'last PO rate',
@@ -8758,7 +9499,17 @@ def _gpm_xlsx(start, end, purchase_source='app', mode='standard'):
             i['closing_stock'], (i.get('closing_by_grade') or {}).get('a_ungraded'), (i.get('closing_by_grade') or {}).get('b_c'),
             (i.get('closing_by_grade') or {}).get('dump'), i['closing_value'],
             i['purchase_amount'], i.get('purchase_amount_app'), i.get('purchase_amount_report'),
-            i['worst_case_amount'], i['sales_amount'], i['gross_profit'], i['gp_percent']] for i in r['items']])
+            i['worst_case_amount'], i['sales_amount'], i['gross_profit'], i['gp_percent'],
+            i.get('fmd_kg'), i.get('fmd_per_kg'), i.get('fmd_cost'), i.get('gp_after_fmd'), i.get('gp_after_fmd_percent'),
+            i.get('packaging_cost_per_unit'), i.get('sold_qty'), i.get('packaging_cost'), i.get('gp_after_fmd_packaging'),
+            i.get('gp_after_fmd_packaging_percent')] for i in r['items']])
+    kind_name = {'tag': 'Tag', 'check_stock': 'Check stock loss (avg rate)', 'no_tag': 'Without tag (avg rate)'}
+    fmd_rows = [[i['item'], kind_name.get(l.get('kind'), ''), l.get('tag'), l.get('po_number'), l['kg'],
+                 ', '.join(f'{k} {v:g}' for k, v in (l.get('by_source') or {}).items()), l.get('po_fmd_total'), l.get('po_kg'),
+                 l.get('fmd_per_kg'), l.get('fmd_cost')] for i in r['items'] for l in (i.get('fmd_lines') or [])]
+    if fmd_rows:
+        sheet('FMD per kg', ['Item', 'Line', 'Item tag', 'PO', 'Kg out', 'Kg out by entry', 'FMD of the PO', 'Kg of the PO',
+                             'FMD per kg', 'FMD cost'], fmd_rows)
     if r.get('purchase_products'):
         sheet('Purchases by product', ['Product ID', 'Product name', 'Matched item', 'Amount'],
               [[p['product_id'], p['product_name'], p['item'] or ('(not tracked)' if p['mapped'] else 'NOT MATCHED'), p['amount']]
@@ -15907,6 +16658,7 @@ _setup_tag_profit()
 _setup_receivables()
 _setup_rcv_statements()
 _setup_entry_tags()
+_setup_gpm_extra_costs()
 _setup_report_automation()
 
 
