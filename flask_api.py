@@ -9273,11 +9273,10 @@ def _sales_qty_item_unit(cur, item, keys, start, end, is_pcs, settings):
     return round(total, 3)
 
 
-def _gpm_stock_items(cur, start, end):
-    canon, aliases = _load_item_catalog(cur)
+def _gpm_pk_cost_items(cur, start, end):
+    """Items of the item-wise GPM (stock updated in the period), packaging items left out."""
     settings = _item_settings_map(cur)
-    cur.execute('SELECT DISTINCT item FROM stock_updates WHERE date BETWEEN ? AND ?', (start, end))
-    items = sorted({n for (raw,) in cur.fetchall() for n in [_resolve_item(raw, canon, aliases)] if n}, key=str.lower)
+    items, _aliases = _gpm_stock_items(cur, start, end, 'standard')
     return [i for i in items if not settings.get(_norm_item(i), {}).get('is_packaging')]
 
 
@@ -9311,7 +9310,7 @@ def gpm_packaging_costs():
             return err
         saved = _gpm_packaging_costs(cur)
         out = []
-        for item in _gpm_stock_items(cur, start, end):
+        for item in _gpm_pk_cost_items(cur, start, end):
             s = saved.get(_norm_item(item))
             out.append({'item': item, 'unit': 'pcs' if _is_pcs_item(item) else 'kg',
                         'cost': s['cost'] if s else None, 'updated_at': s['updated_at'] if s else None})
